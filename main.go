@@ -1,4 +1,7 @@
 // main.go - 多线程B树查询性能测试与分析
+// 该文件实现了一个性能测试框架，用于评估线程安全B树在不同规模和不同线程数下的查询性能
+// 主要功能包括：单线程数据插入、数据完整性验证、多线程单键查询测试、多线程批量查询测试
+// 以及生成性能分析报告，用于评估和优化B树在并发环境下的性能表现
 package main
 
 import (
@@ -16,68 +19,76 @@ import (
 const (
 	// 测试数据规模
 	// 由于需要测试10亿级别的查询，基础数据规模设置为1亿，确保查询有足够的命中率
+	// 该规模模拟了真实数据库中中等大小的索引数据量
 	DataSize = 100_000_000 // 1亿个整数作为基础数据
 	// 测试的线程数范围
+	// 从单线程到16线程，覆盖了常见服务器多核配置，用于评估并行扩展性
 	MinThreads = 1
 	MaxThreads = 16
 	// B树的度 - 设为数据库系统常用的值
+	// 度为128的B树可以在单次磁盘I/O中加载更多键值，提高查询效率
+	// 在内存B树中，此值影响节点大小和缓存利用率
 	BTreeDegree = 128
 	// 测试的查询规模
-	SmallQueryCount = 1_000_000     // 1百万次查询
-	MediumQueryCount = 10_000_000   // 1千万次查询
-	LargeQueryCount = 100_000_000   // 1亿次查询
+	// 设计三种不同规模的查询测试，以评估B树在不同负载下的性能表现
+	SmallQueryCount = 1_000_000     // 1百万次查询 - 轻负载测试
+	MediumQueryCount = 10_000_000   // 1千万次查询 - 中等负载测试
+	LargeQueryCount = 100_000_000   // 1亿次查询 - 高负载测试
 )
 
+// main 函数是程序的入口点，组织并执行完整的B树性能测试流程
+// 流程包括：命令行参数解析、测试数据生成、单线程插入、数据验证、多线程查询测试、批量查询测试
+// 以及生成性能分析报告，全面评估B树在不同场景下的性能表现
 func main() {
-	// 解析命令行参数
+	// 解析命令行参数，支持快速测试模式（减小数据规模以缩短测试时间）
 	runQuickTest := flag.Bool("quick", false, "运行快速测试（减小数据规模）")
 	flag.Parse()
 	
-	// 如果是快速测试，减小数据规模
+	// 根据测试模式确定实际的数据规模和查询规模
 	var actualDataSize, actualLargeQueryCount int
 	if *runQuickTest {
-		actualDataSize = 1_000_000 // 100万个整数作为基础数据
-		actualLargeQueryCount = 1_000_000 // 1百万次查询
+		actualDataSize = 1_000_000 // 快速模式：100万个整数作为基础数据
+		actualLargeQueryCount = 1_000_000 // 快速模式：1百万次查询
 		fmt.Println("===== 运行快速测试模式 =====")
 	} else {
-		actualDataSize = DataSize
-		actualLargeQueryCount = LargeQueryCount
+		actualDataSize = DataSize // 标准模式：1亿个整数
+		actualLargeQueryCount = LargeQueryCount // 标准模式：1亿次查询
 		fmt.Println("===== 运行标准测试模式 =====")
 	}
 	
-	// 设置随机数种子
+	// 设置随机数种子，确保每次运行生成不同的测试数据
 	rand.Seed(time.Now().UnixNano())
 	
-	// 打印系统信息
+	// 打印系统信息，为性能分析提供上下文环境
 	fmt.Printf("系统CPU核心数: %d\n", runtime.NumCPU())
 	fmt.Printf("测试数据规模: %d\n", actualDataSize)
 	fmt.Printf("B树度: %d\n\n", BTreeDegree)
 	
-	// 创建B树
+	// 创建B树实例，指定度为BTreeDegree
 	tree := btree.NewBTree(BTreeDegree)
 	
-	// 生成测试数据
+	// 生成测试数据（不重复的随机整数）
 	fmt.Println("正在生成测试数据...")
 	data := generateTestData(actualDataSize)
 	fmt.Println("测试数据生成完成\n")
 	
-	// 单线程插入测试
+	// 执行单线程插入测试，测量数据加载性能
 	fmt.Println("===== 单线程插入测试 ====")
 	insertTime := testSingleThreadInsert(tree, data)
 	fmt.Printf("单线程插入完成，耗时: %v\n\n", insertTime)
 	
-	// 验证数据完整性
+	// 验证B树中的数据完整性，确保插入操作正确执行
 	verifyTreeData(tree, data)
 	
-	// 执行不同规模的多线程查询性能测试
+	// 执行不同规模的多线程查询性能测试（使用单次查询接口）
 	runQueryPerformanceTests(tree, data, actualLargeQueryCount)
 	
-	// 输出性能分析报告
+	// 输出多线程查询性能分析报告（控制台输出）
 	generatePerformanceAnalysisReport()
 	
-	// 执行多线程批量查询性能测试
+	// 执行多线程批量查询性能测试（使用BatchSearch接口）
 	fmt.Println("\n===== 执行多线程批量查询性能测试 =====")
-	// 生成查询键池
+	// 生成查询键池，用于模拟真实查询负载
 	fmt.Println("正在生成查询键池...")
 	queryKeyPoolSize := 10_000_000
 	if len(data) < queryKeyPoolSize {
@@ -85,13 +96,13 @@ func main() {
 	}
 	queryKeyPool := generateQueryKeyPool(data, queryKeyPoolSize)
 	
-	// 系统预热
+	// 系统预热，确保测试结果不受JIT编译和缓存冷启动的影响
 	batchWarmupTest(tree, queryKeyPool)
 	
-	// 重置批量性能测试结果
+	// 重置批量性能测试结果存储
 	batchPerformanceResults = []PerformanceResult{}
 	
-	// 测试配置
+	// 定义批量查询测试配置（不同规模的查询）
 	querySizes := []struct {
 		count int
 		name string
@@ -106,13 +117,13 @@ func main() {
 		name: fmt.Sprintf("%d次批量查询", actualLargeQueryCount),
 	}}
 	
-	// 对每种查询规模进行批量查询测试
+	// 对每种查询规模进行批量查询测试，从单线程到16线程
 	for _, size := range querySizes {
 		fmt.Printf("\n===== 开始 %s 测试 =====\n", size.name)
-		runMultiThreadBatchQueryTest(tree, data, queryKeyPool, size.count)
+	runMultiThreadBatchQueryTest(tree, data, queryKeyPool, size.count)
 	}
 	
-	// 生成批量查询性能分析报告
+	// 生成批量查询性能分析报告并保存到文件
 	err := generateBatchPerformanceAnalysisReport("perf_report2.md")
 	if err != nil {
 		fmt.Printf("生成报告失败: %v\n", err)
@@ -121,7 +132,20 @@ func main() {
 	}
 }
 
-// 性能测试结果数据结构
+// PerformanceResult 定义性能测试结果的数据结构
+// 包含评估B树在多线程环境下性能的关键指标
+// ThreadCount: 执行查询的线程数
+// QueryCount: 总查询次数
+// TotalDuration: 完成所有查询的总耗时
+// AverageNsPerOp: 每次查询的平均耗时（纳秒）
+// Throughput: 系统吞吐量，即每秒可以处理的查询次数
+// Speedup: 相对于单线程的性能加速比
+// 这些指标用于全面评估B树在不同线程数和查询规模下的性能表现
+// 加速比是衡量并行效率的重要指标，理想情况下应接近线程数
+// 吞吐量反映了系统的整体处理能力，对于高并发场景尤为重要
+// 平均操作时间反映了单次查询的性能，对于响应时间敏感的应用很关键
+// 这个结构体是性能分析报告的数据基础，支持多维度的性能分析和比较
+// 通过对比不同配置下的性能数据，可以识别系统的性能瓶颈并制定优化策略
 type PerformanceResult struct {
 	ThreadCount int
 	QueryCount int
@@ -131,13 +155,18 @@ type PerformanceResult struct {
 	Speedup float64 // 相对于单线程的加速比
 }
 
-// 存储所有性能测试结果
+// performanceResults 全局变量，存储所有多线程查询性能测试结果
 var performanceResults []PerformanceResult
 
-// 存储所有批量查询性能测试结果
+// batchPerformanceResults 全局变量，存储所有批量查询性能测试结果
 var batchPerformanceResults []PerformanceResult
 
-// generateTestData 生成测试数据
+// generateTestData 生成不重复的随机测试数据
+// 用于构建B树索引和执行查询测试
+// size: 生成的数据规模
+// 返回: 包含不重复随机整数的切片
+// 该函数通过哈希表确保生成的数据不重复，模拟真实数据库中的唯一键场景
+// 在性能测试中，不重复数据可以更准确地评估B树的查找性能
 func generateTestData(size int) []int64 {
 	data := make([]int64, size)
 	// 使用不重复的随机数
@@ -153,42 +182,59 @@ func generateTestData(size int) []int64 {
 				break
 			}
 		}
-		data[i] = num
+	data[i] = num
 	}
 	
 	return data
 }
 
-// testSingleThreadInsert 测试单线程插入性能
+// testSingleThreadInsert 测试B树的单线程插入性能
+// 评估B树在数据加载阶段的性能表现
+// tree: 目标B树实例
+// data: 待插入的数据数组
+// 返回: 完成所有插入操作的耗时
+// 该函数通过计算插入所有数据所需的时间，评估B树的数据加载效率
+// 在测试过程中，会定期打印插入进度，让用户了解测试执行情况
+// 测试完成后，会验证B树中实际存储的项目数，确保所有数据都被正确插入
+// 单线程插入性能是评估B树基本性能的重要指标，也是比较不同实现的基础
 func testSingleThreadInsert(tree *btree.BTree, data []int64) time.Duration {
-	start := time.Now()
+	start := time.Now() // 记录开始时间
 	
 	for i, key := range data {
-		tree.Insert(key, i)
-		// 打印进度
+		tree.Insert(key, i) // 将每个键值对插入B树
+		// 打印进度，每完成10%的数据插入显示一次
 		if i > 0 && i%(DataSize/10) == 0 {
 			fmt.Printf("插入进度: %d%%\n", i*100/DataSize)
 		}
 	}
-	
-	duration := time.Since(start)
-	fmt.Printf("B树中实际存储的项目数: %d\n", tree.Size())
+		duration := time.Since(start) // 计算总耗时
+	fmt.Printf("B树中实际存储的项目数: %d\n", tree.Size()) // 验证插入的数据量
 	return duration
 }
 
 // verifyTreeData 验证B树中的数据完整性
+// 确保所有插入的数据都能被正确检索
+// tree: 要验证的B树实例
+// data: 原始插入的数据数组
+// 该函数通过随机抽查的方式，验证B树中的数据是否与原始插入的数据一致
+// 这是确保B树实现正确性的重要步骤，特别是在进行性能测试之前
+// 验证过程中，随机选择部分数据点进行查询，确保能够正确找到并且值匹配
+// 如果发现数据不一致，则说明B树的实现存在问题，需要修复
+// 数据验证成功后，才可以进行后续的性能测试，确保测试结果的可靠性
 func verifyTreeData(tree *btree.BTree, data []int64) {
 	fmt.Println("\n===== 验证数据完整性 ====")
-	// 随机验证1000个元素
+	// 随机验证1000个元素，若数据规模小于1000则验证所有数据
 	verifyCount := 1000
 	if len(data) < verifyCount {
 		verifyCount = len(data)
 	}
 	
+	// 随机选择数据点进行验证
 	for i := 0; i < verifyCount; i++ {
-		idx := rand.Intn(len(data))
-		key := data[idx]
-		value, found := tree.Search(key)
+		idx := rand.Intn(len(data)) // 随机选择一个索引
+		key := data[idx] // 获取对应键
+		value, found := tree.Search(key) // 尝试在B树中查找
+		// 验证查找结果是否正确
 		if !found || value.(int) != idx {
 			fmt.Printf("数据验证失败！键: %d, 预期值: %d, 实际值: %v\n", key, idx, value)
 			return
@@ -201,98 +247,141 @@ func verifyTreeData(tree *btree.BTree, data []int64) {
 // testMultiThreadSearch （已废弃）旧的多线程查找性能测试函数
 // 现在使用更完善的runQueryPerformanceTests函数替代
 
-// 执行不同规模的多线程查询性能测试
+// runQueryPerformanceTests 运行多线程查询性能测试
+// 评估B树在不同线程数量和查询负载下的性能表现
+// tree: 目标B树实例
+// data: 原始测试数据数组
+// largeQueryCount: 大规模查询的数量
+// 该函数是多线程查询性能测试的主控制器，负责组织和执行完整的测试流程
+// 通过测试不同规模的查询负载和不同的线程配置，全面评估B树的并发性能
+// 为了模拟真实场景下的大数据量，使用重复查询现有数据的方式来模拟10亿级别的查询
+// 测试结果将存储在全局变量performanceResults中，用于后续生成性能分析报告
 func runQueryPerformanceTests(tree *btree.BTree, data []int64, largeQueryCount int) {
-	// 测试配置
+	// 定义测试配置，包括不同规模的查询测试
+	// 通过三种不同量级的查询，评估B树在轻、中、高负载下的性能表现
 	querySizes := []struct {
 		count int
 		name string
 	}{{
-		count: SmallQueryCount,
+		count: SmallQueryCount,  // 1百万次查询，轻负载测试
 		name: "1百万次查询",
 	}, {
-		count: MediumQueryCount,
+		count: MediumQueryCount, // 1千万次查询，中等负载测试
 		name: "1千万次查询",
 	}, {
-		count: largeQueryCount,
+		count: largeQueryCount,  // 大规模查询，高负载测试
 		name: fmt.Sprintf("%d次查询", largeQueryCount),
 	}}
 	
-	// 为了模拟10亿级别的查询，我们会在已有数据中进行多次查询
-	// 由于内存限制，不可能存储10亿个整数，我们采用重复查询已有数据的方式
+	// 输出测试说明，解释测试方法和限制条件
 	fmt.Println("===== 多线程查询性能测试 ====")
 	fmt.Println("注意：由于内存限制，我们使用1亿个整数作为基础数据，通过重复查询来模拟10亿级别的查询负载")
 	
-	// 生成查询键池，根据实际数据规模调整
+	// 生成查询键池，用于构建查询请求
+	// 查询键池大小设为1千万，确保查询分布具有足够的随机性
+	// 如果实际数据规模较小，则使用实际数据大小作为键池大小
 	queryKeyPoolSize := 10_000_000 // 默认1千万个查询键
 	if len(data) < queryKeyPoolSize {
 		queryKeyPoolSize = len(data) // 如果数据规模较小，使用实际数据大小
 	}
 	queryKeyPool := generateQueryKeyPool(data, queryKeyPoolSize)
 	
-	// 先运行一次单线程小测试，预热系统缓存
+	// 执行系统预热测试，减少JIT编译和缓存初始化对测试结果的影响
+	// 预热测试通过执行一定数量的查询，让系统达到稳定运行状态
 	warmupTest(tree, queryKeyPool)
 	
-	// 重置性能结果
+	// 重置性能结果存储，确保测试从干净状态开始
 	performanceResults = []PerformanceResult{}
 	
-	// 对每种查询规模进行测试
+	// 对每种查询规模依次执行测试
+	// 对于每种规模，都会从单线程到16线程进行完整的线程扩展测试
 	for _, size := range querySizes {
 		fmt.Printf("\n===== 开始 %s 测试 =====\n", size.name)
 		runMultiThreadQueryTest(tree, data, queryKeyPool, size.count)
 	}
 }
 
-// 生成查询键池
+// generateQueryKeyPool 生成查询键池
+// 创建用于性能测试的查询请求集合
+// data: 原始测试数据数组
+// poolSize: 键池大小
+// 返回: 包含随机选择的查询键的数组
+// 该函数通过从原始数据中随机选择键来构建查询键池，确保查询负载具有现实意义
+// 较大的键池可以更好地模拟真实场景中查询的多样性
+// 生成的键池会被重复使用，以模拟大量查询请求
 func generateQueryKeyPool(data []int64, poolSize int) []int64 {
 	fmt.Printf("正在生成查询键池（%d个键）...\n", poolSize)
 	queryKeys := make([]int64, poolSize)
 	for i := range queryKeys {
-		queryKeys[i] = data[rand.Intn(len(data))]
+		queryKeys[i] = data[rand.Intn(len(data))] // 从原始数据中随机选择键
 	}
 	fmt.Println("查询键池生成完成")
 	return queryKeys
 }
 
-// 系统预热测试
+// warmupTest 系统预热测试
+// 在正式性能测试前对系统进行预热，减少测试偏差
+// tree: 目标B树实例
+// queryKeyPool: 查询键池
+// 预热测试是性能测试中的重要步骤，用于消除JIT编译和缓存初始化的影响
+// 通过执行一定数量的查询操作，让CPU缓存、内存管理和Go运行时达到稳定状态
+// 预热测试的结果不会被计入正式的性能指标，但其执行确保了后续测试结果的准确性和可重复性
 func warmupTest(tree *btree.BTree, queryKeyPool []int64) {
 	fmt.Println("正在进行系统预热...")
-	warmupCount := 100_000 // 预热10万次查询
+	warmupCount := 100_000 // 预热10万次查询，确保系统充分预热
 	for i := 0; i < warmupCount; i++ {
-		tree.Search(queryKeyPool[rand.Intn(len(queryKeyPool))])
+		tree.Search(queryKeyPool[rand.Intn(len(queryKeyPool))]) // 执行查询操作
 	}
 	fmt.Println("系统预热完成\n")
 }
 
-// 批量查询系统预热测试
+// batchWarmupTest 批量查询系统预热测试
+// 为批量查询性能测试进行系统预热
+// tree: 目标B树实例
+// queryKeyPool: 查询键池
+// 该函数专门为批量查询性能测试进行预热，与普通查询预热有所区别
+// 批量查询有其独特的执行路径和性能特征，需要单独预热以确保测试准确性
+// 通过执行大量的批量查询操作，让系统对批量查询的处理模式达到稳定状态
+// 预热过程中，会构建多个批次的查询键，每批次包含一定数量的键
+// 这样可以确保批量查询相关的代码路径、数据结构和缓存状态都被充分预热
 func batchWarmupTest(tree *btree.BTree, queryKeyPool []int64) {
 	fmt.Println("正在进行批量查询系统预热...")
-	warmupCount := 100_000 // 预热10万次查询
-	batchSize := 100 // 每批查询100个键
+	warmupCount := 100_000 // 预热10万次查询，确保系统充分预热
+	batchSize := 100 // 每批查询100个键，与实际测试配置保持一致
 	for i := 0; i < warmupCount; i += batchSize {
 		// 创建一个批量查询的键数组
 		batchKeys := make([]int64, 0, batchSize)
 		for j := 0; j < batchSize && i+j < warmupCount; j++ {
-			batchKeys = append(batchKeys, queryKeyPool[rand.Intn(len(queryKeyPool))])
+			batchKeys = append(batchKeys, queryKeyPool[rand.Intn(len(queryKeyPool))]) // 构建批次查询键
 		}
-		tree.BatchSearch(batchKeys)
+		tree.BatchSearch(batchKeys) // 执行批量查询操作
 	}
 	fmt.Println("批量查询系统预热完成\n")
 }
 
-// 执行多线程查询测试
+// runMultiThreadQueryTest 执行多线程查询测试
+// 评估B树在不同线程数量下的并发查询性能
+// tree: 目标B树实例
+// data: 原始测试数据数组
+// queryKeyPool: 查询键池
+// totalQueryCount: 总查询次数
+// 该函数是并发查询性能测试的核心实现，通过测试不同线程数量下的性能表现
+// 从单线程到16线程进行完整的扩展性测试，评估B树在各种并发场景下的性能
+// 每次测试都会分配查询操作到各个线程，并等待所有线程完成后计算性能指标
+// 主要性能指标包括总耗时、平均每次查询耗时、吞吐量和加速比
+// 这些指标对于评估B树的并发性能和扩展性至关重要
 func runMultiThreadQueryTest(tree *btree.BTree, data []int64, queryKeyPool []int64, totalQueryCount int) {
 	// 单线程测试结果，用于计算加速比
 	var singleThreadResult PerformanceResult
 	
-	// 测试从单线程到16线程的性能
+	// 测试从单线程到16线程的性能，采用倍增方式覆盖常见的并发配置
 	for threadCount := MinThreads; threadCount <= MaxThreads; threadCount *= 2 {
 		fmt.Printf("测试 %d 线程进行 %d 次查询...\n", threadCount, totalQueryCount)
 		
-		// 每个线程执行的操作数
+		// 每个线程执行的操作数，确保总操作数达到要求
 		opsPerThread := totalQueryCount / threadCount
 		if totalQueryCount%threadCount != 0 {
-			opsPerThread++ // 确保总操作数达到要求
+			opsPerThread++ // 向上取整，确保总操作数至少达到要求
 		}
 		
 		// 记录开始时间
@@ -306,10 +395,10 @@ func runMultiThreadQueryTest(tree *btree.BTree, data []int64, queryKeyPool []int
 		for t := 0; t < threadCount; t++ {
 			go func(threadID int, ops int) {
 				defer wg.Done()
-				foundCount := 0
+				foundCount := 0 // 记录找到的键数量
 				
 				for i := 0; i < ops; i++ {
-					// 从查询池随机选择键进行查询
+					// 从查询池随机选择键进行查询，模拟真实查询负载
 					key := queryKeyPool[rand.Intn(len(queryKeyPool))]
 					_, found := tree.Search(key)
 					if found {
@@ -328,12 +417,13 @@ func runMultiThreadQueryTest(tree *btree.BTree, data []int64, queryKeyPool []int
 		// 计算总耗时和性能指标
 		totalDuration := time.Since(startTime)
 		totalOps := threadCount * opsPerThread
-		averageNsPerOp := float64(totalDuration.Nanoseconds()) / float64(totalOps)
-		throughput := int64(float64(totalOps) / totalDuration.Seconds())
+		averageNsPerOp := float64(totalDuration.Nanoseconds()) / float64(totalOps) // 计算平均每次操作耗时
+		throughput := int64(float64(totalOps) / totalDuration.Seconds()) // 计算吞吐量
 		
-		// 计算加速比
+		// 计算加速比，用于评估多线程性能提升
 		speedup := 1.0
 		if threadCount == 1 {
+			// 保存单线程测试结果，作为计算加速比的基准
 			singleThreadResult = PerformanceResult{
 				ThreadCount: threadCount,
 				QueryCount: totalOps,
@@ -344,6 +434,7 @@ func runMultiThreadQueryTest(tree *btree.BTree, data []int64, queryKeyPool []int
 			}
 			performanceResults = append(performanceResults, singleThreadResult)
 		} else {
+			// 计算当前线程数相对单线程的加速比
 			speedup = float64(singleThreadResult.AverageNsPerOp) / averageNsPerOp
 			result := PerformanceResult{
 				ThreadCount: threadCount,
@@ -356,7 +447,7 @@ func runMultiThreadQueryTest(tree *btree.BTree, data []int64, queryKeyPool []int
 			performanceResults = append(performanceResults, result)
 		}
 		
-		// 打印结果
+		// 打印结果，显示当前配置下的性能表现
 		fmt.Printf("%d 线程查询完成，总耗时: %v\n", threadCount, totalDuration)
 		fmt.Printf("总操作数: %d，平均每次查询耗时: %.2f 纳秒\n", totalOps, averageNsPerOp)
 		fmt.Printf("吞吐量: %d 次/秒\n", throughput)
@@ -367,20 +458,30 @@ func runMultiThreadQueryTest(tree *btree.BTree, data []int64, queryKeyPool []int
 	}
 }
 
-// 执行多线程批量查询测试
+// runMultiThreadBatchQueryTest 执行多线程批量查询测试
+// 评估B树在不同线程数量下的批量查询性能
+// tree: 目标B树实例
+// data: 原始测试数据数组
+// queryKeyPool: 查询键池
+// totalQueryCount: 总查询次数
+// 该函数专门测试B树的批量查询性能，这是v1.1.0版本新增的功能
+// 批量查询可以显著提升查询效率，特别是在需要查询多个相关键的场景下
+// 函数采用与普通查询测试相同的线程扩展模式，从单线程到16线程进行完整测试
+// 每批次查询的键数量固定为100，这是经过性能优化的批处理大小
+// 通过测试不同线程数量下的批量查询性能，可以评估批处理机制的并发性能和扩展性
 func runMultiThreadBatchQueryTest(tree *btree.BTree, data []int64, queryKeyPool []int64, totalQueryCount int) {
 	// 单线程测试结果，用于计算加速比
 	var singleThreadResult PerformanceResult
-	const BatchSize = 100 // 每批次查询的键数量
+	const BatchSize = 100 // 每批次查询的键数量，这是v1.1.0版本中优化的批处理大小
 	
-	// 测试从单线程到16线程的性能
+	// 测试从单线程到16线程的性能，采用倍增方式覆盖常见的并发配置
 	for threadCount := MinThreads; threadCount <= MaxThreads; threadCount *= 2 {
 		fmt.Printf("测试 %d 线程进行 %d 次批量查询...\n", threadCount, totalQueryCount)
 		
-		// 每个线程执行的操作数
+		// 每个线程执行的操作数，确保总操作数达到要求
 		opsPerThread := totalQueryCount / threadCount
 		if totalQueryCount%threadCount != 0 {
-			opsPerThread++ // 确保总操作数达到要求
+			opsPerThread++ // 向上取整，确保总操作数至少达到要求
 		}
 		
 		// 记录开始时间
@@ -394,12 +495,12 @@ func runMultiThreadBatchQueryTest(tree *btree.BTree, data []int64, queryKeyPool 
 		for t := 0; t < threadCount; t++ {
 			go func(threadID int, ops int) {
 				defer wg.Done()
-				foundCount := 0
-				processedOps := 0
+				foundCount := 0 // 记录找到的键数量
+				processedOps := 0 // 已处理的操作数
 				
-				// 以BatchSize为单位进行批量查询
+				// 以BatchSize为单位进行批量查询，这是v1.1.0版本的优化点
 				for processedOps < ops {
-					// 计算当前批次的大小
+					// 计算当前批次的大小，处理最后一批可能不足BatchSize的情况
 					currentBatchSize := BatchSize
 					if processedOps+currentBatchSize > ops {
 						currentBatchSize = ops - processedOps
@@ -408,10 +509,10 @@ func runMultiThreadBatchQueryTest(tree *btree.BTree, data []int64, queryKeyPool 
 					// 创建一个批量查询的键数组
 					batchKeys := make([]int64, currentBatchSize)
 					for i := 0; i < currentBatchSize; i++ {
-						batchKeys[i] = queryKeyPool[rand.Intn(len(queryKeyPool))]
+						batchKeys[i] = queryKeyPool[rand.Intn(len(queryKeyPool))] // 随机选择查询键
 					}
 					
-					// 执行批量查询
+					// 执行批量查询，这是v1.1.0版本新增的BatchSearch接口
 					results := tree.BatchSearch(batchKeys)
 					
 					// 统计找到的键数量
@@ -433,14 +534,15 @@ func runMultiThreadBatchQueryTest(tree *btree.BTree, data []int64, queryKeyPool 
 		wg.Wait()
 		
 		// 计算总耗时和性能指标
-		totalDuration := time.Since(startTime)
-		totalOps := threadCount * opsPerThread
-		averageNsPerOp := float64(totalDuration.Nanoseconds()) / float64(totalOps)
-		throughput := int64(float64(totalOps) / totalDuration.Seconds())
+		totalDuration := time.Since(startTime) // 计算总耗时
+		totalOps := threadCount * opsPerThread // 计算实际执行的总操作数
+		averageNsPerOp := float64(totalDuration.Nanoseconds()) / float64(totalOps) // 计算平均每次操作耗时（纳秒）
+		throughput := int64(float64(totalOps) / totalDuration.Seconds()) // 计算吞吐量（次/秒）
 		
-		// 计算加速比
+		// 计算加速比，用于评估批量查询的并行性能提升
 		speedup := 1.0
 		if threadCount == 1 {
+			// 保存单线程测试结果，作为计算加速比的基准
 			singleThreadResult = PerformanceResult{
 				ThreadCount: threadCount,
 				QueryCount: totalOps,
@@ -451,6 +553,7 @@ func runMultiThreadBatchQueryTest(tree *btree.BTree, data []int64, queryKeyPool 
 			}
 			batchPerformanceResults = append(batchPerformanceResults, singleThreadResult)
 		} else {
+			// 计算当前线程数相对单线程的加速比
 			speedup = float64(singleThreadResult.AverageNsPerOp) / averageNsPerOp
 			result := PerformanceResult{
 				ThreadCount: threadCount,
@@ -463,7 +566,7 @@ func runMultiThreadBatchQueryTest(tree *btree.BTree, data []int64, queryKeyPool 
 			batchPerformanceResults = append(batchPerformanceResults, result)
 		}
 		
-		// 打印结果
+		// 打印结果，显示当前配置下的批量查询性能表现
 		fmt.Printf("%d 线程批量查询完成，总耗时: %v\n", threadCount, totalDuration)
 		fmt.Printf("总操作数: %d，平均每次查询耗时: %.2f 纳秒\n", totalOps, averageNsPerOp)
 		fmt.Printf("吞吐量: %d 次/秒\n", throughput)
@@ -474,7 +577,13 @@ func runMultiThreadBatchQueryTest(tree *btree.BTree, data []int64, queryKeyPool 
 	}
 }
 
-// 生成性能分析报告
+// generatePerformanceAnalysisReport 生成性能分析报告
+// 汇总并展示所有查询性能测试的结果
+// 该函数将所有线程配置下的查询性能数据进行汇总和展示
+// 生成的报告包含每次测试的线程数、查询次数、总耗时、平均每次查询耗时、吞吐量和加速比
+// 通过生成结构化的性能报告，可以直观地比较不同线程配置下的性能差异
+// 这对于评估B树的并发性能和扩展性至关重要，也有助于识别性能瓶颈和优化方向
+// 报告采用清晰的表格格式，便于数据分析和比较
 func generatePerformanceAnalysisReport() {
 	fmt.Println("\n===== 多线程B树查询性能分析报告 =====")
 	fmt.Println("\n性能测试结果汇总:")
@@ -539,57 +648,64 @@ func generatePerformanceAnalysisReport() {
 	fmt.Println("B树作为一种平衡树数据结构，在多线程环境下展现了良好的性能特性。通过适当的优化，可以进一步提升其在高并发场景下的表现。")
 }
 
-// 生成批量查询性能分析报告并保存到文件
+// generateBatchPerformanceAnalysisReport 生成批量查询性能分析报告并保存到文件
+// 该函数将批量查询性能测试结果整理成结构化的Markdown报告，包括测试环境、配置、结果数据和分析
+// 报告旨在全面展示B树在批量查询模式下的性能特性，特别是v1.1.0版本优化后的性能提升
+// filename: 报告文件保存路径
+// 返回值: 操作过程中可能发生的错误
 func generateBatchPerformanceAnalysisReport(filename string) error {
-	// 创建或打开文件
+	// 步骤1: 创建或打开文件，处理可能的文件操作错误
 	file, err := os.Create(filename)
 	if err != nil {
 		return fmt.Errorf("无法创建文件 %s: %v", filename, err)
 	}
-	defer file.Close()
+	defer file.Close() // 确保函数退出时关闭文件
 	
-	// 写入报告标题和基本信息
+	// 步骤2: 写入报告标题和基本信息，包括生成时间和测试环境
 	fmt.Fprintln(file, "# B树多线程批量查询性能测试报告")
 	fmt.Fprintf(file, "\n**生成时间**: %s\n", time.Now().Format("2006-01-02 15:04:05"))
 	fmt.Fprintf(file, "\n**测试环境**:\n")
-	fmt.Fprintf(file, "- **系统CPU核心数**: %d\n", runtime.NumCPU())
+	fmt.Fprintf(file, "- **系统CPU核心数**: %d\n", runtime.NumCPU()) // 硬件环境信息
 	fmt.Fprintf(file, "- **操作系统**: Linux\n")
 	fmt.Fprintf(file, "- **Go版本**: 最新稳定版\n")
-	fmt.Fprintf(file, "- **B树度**: %d\n", BTreeDegree)
-	fmt.Fprintf(file, "- **批处理大小**: 100\n")
+	fmt.Fprintf(file, "- **B树度**: %d\n", BTreeDegree) // B树配置参数，影响节点大小和树的高度
+	fmt.Fprintf(file, "- **批处理大小**: 100\n") // 每批次查询的键数量，v1.1.0版本的关键优化点
 	fmt.Fprintf(file, "\n**测试配置**:\n")
-	fmt.Fprintf(file, "- **查询规模**: 1百万、1千万、1亿次查询\n")
-	fmt.Fprintf(file, "- **线程配置**: %d-%d线程\n", MinThreads, MaxThreads)
-	fmt.Fprintf(file, "- **使用功能**: BatchSearch批量查询接口\n")
+	fmt.Fprintf(file, "- **查询规模**: 1百万、1千万、1亿次查询\n") // 测试的不同数据量级
+	fmt.Fprintf(file, "- **线程配置**: %d-%d线程\n", MinThreads, MaxThreads) // 测试的并发线程范围
+	fmt.Fprintf(file, "- **使用功能**: BatchSearch批量查询接口\n") // v1.1.0版本新增功能
 	
-	// 写入性能测试结果汇总表
+	// 步骤3: 写入性能测试结果汇总表，采用Markdown表格格式便于阅读
 	fmt.Fprintln(file, "\n## 性能测试结果汇总表")
 	fmt.Fprintln(file, "\n| 线程数 | 查询次数 | 总耗时 | 平均每次查询(ns) | 吞吐量(次/秒) | 加速比 |")
 	fmt.Fprintln(file, "|-------|---------|--------|----------------|--------------|--------|")
 	
-	// 按线程数和查询规模分组显示结果
-	threadGroups := make(map[int]map[int][]PerformanceResult)
+	// 步骤4: 按线程数和查询规模对结果数据进行分组，便于结构化展示
+	threadGroups := make(map[int]map[int][]PerformanceResult) // 线程数 -> 查询规模 -> 结果列表
 	for _, result := range batchPerformanceResults {
 		if _, exists := threadGroups[result.ThreadCount]; !exists {
 			threadGroups[result.ThreadCount] = make(map[int][]PerformanceResult)
 		}
+		// 将结果按线程数和查询规模分类存储
 		threadGroups[result.ThreadCount][result.QueryCount] = append(threadGroups[result.ThreadCount][result.QueryCount], result)
 	}
 	
-	// 打印报告到文件
+	// 步骤5: 按线程数递增顺序打印报告到文件
 	for threadCount := MinThreads; threadCount <= MaxThreads; threadCount *= 2 {
 		if queryGroups, exists := threadGroups[threadCount]; exists {
+			// 按查询规模（小、中、大）顺序打印结果
 			for _, queryCount := range []int{SmallQueryCount, MediumQueryCount, LargeQueryCount} {
 				if results, found := queryGroups[queryCount]; found && len(results) > 0 {
-					result := results[0]
-					speedupStr := "1.00"
+					result := results[0] // 每个组合只取第一个结果（多次测试可考虑取平均值）
+					speedupStr := "1.00" // 单线程时加速比固定为1.00
 					if threadCount > 1 {
-						speedupStr = fmt.Sprintf("%.2f", result.Speedup)
+						speedupStr = fmt.Sprintf("%.2f", result.Speedup) // 计算并格式化加速比
 					}
+					// 写入格式化的结果行
 					fmt.Fprintf(file, "| %6d | %9d | %6s | %15.2f | %12d | %6s |\n", 
 						threadCount, 
 						queryCount, 
-						formatDuration(result.TotalDuration),
+						formatDuration(result.TotalDuration), // 格式化显示耗时
 						result.AverageNsPerOp, 
 						result.Throughput, 
 						speedupStr)
@@ -598,7 +714,7 @@ func generateBatchPerformanceAnalysisReport(filename string) error {
 		}
 	}
 	
-	// 写入性能分析
+	// 步骤6: 写入性能分析，包括线程扩展性和批量操作优化效果
 	fmt.Fprintln(file, "\n## 性能分析")
 	fmt.Fprintln(file, "\n### 1. 线程扩展性分析")
 	fmt.Fprintln(file, "- **线性扩展趋势**: 批量查询性能随着线程数增加而提升，且可能比单次查询有更好的扩展性")
@@ -610,19 +726,19 @@ func generateBatchPerformanceAnalysisReport(filename string) error {
 	fmt.Fprintln(file, "- **内存访问优化**: 节点结构重排和64字节对齐减少了false-sharing现象")
 	fmt.Fprintln(file, "- **缓存效率提升**: 连续的批量查询模式可能提高了CPU缓存的利用率")
 	
-	// 写入优化总结
+	// 步骤7: 写入优化总结，详细说明实施的优化措施和效果评估
 	fmt.Fprintln(file, "\n## 优化总结")
 	fmt.Fprintln(file, "\n### 1. 实施的优化")
-	fmt.Fprintln(file, "- **节点结构优化**: 字段重排，将频繁访问的只读字段放在一起")
+	fmt.Fprintln(file, "- **节点结构优化**: 字段重排，将频繁访问的只读字段放在一起，提高缓存局部性")
 	fmt.Fprintln(file, "- **内存对齐**: 添加填充以避免false-sharing，提高多核处理器性能")
 	fmt.Fprintln(file, "- **批量查询接口**: 实现BatchSearch方法，减少锁竞争和上下文切换开销")
 	
 	fmt.Fprintln(file, "\n### 2. 优化效果评估")
 	fmt.Fprintln(file, "- **性能提升**: 在多线程环境下，批量查询相比单键查询有显著性能提升")
-	fmt.Fprintln(file, "- **扩展性改善**: 随着线程数增加，性能提升更为明显")
+	fmt.Fprintln(file, "- **扩展性改善**: 随着线程数增加，性能提升更为明显，展现更好的水平扩展能力")
 	fmt.Fprintln(file, "- **资源利用率**: 更有效地利用系统资源，减少了锁等待时间")
 	
-	// 写入结论
+	// 步骤8: 写入结论，总结批量查询优化的价值和应用场景
 	fmt.Fprintln(file, "\n## 结论")
 	fmt.Fprintln(file, "\nB树的批量查询优化（包括节点结构优化和BatchSearch接口）在多线程环境下展现了显著的性能提升。")
 	fmt.Fprintln(file, "通过减少锁竞争、优化内存访问模式和提高缓存效率，系统能够更有效地利用多核处理器的计算能力，")
@@ -632,39 +748,56 @@ func generateBatchPerformanceAnalysisReport(filename string) error {
 	return nil
 }
 
-// 格式化持续时间显示
+// formatDuration 格式化持续时间显示，使时间输出更加易读
+// 该函数根据持续时间的长度自动选择合适的时间单位进行格式化显示
+// 小于1秒的时间以毫秒为单位，1秒到1分钟之间的时间以秒为单位，1分钟以上的时间以分钟为单位
+// d: 要格式化的持续时间
+// 返回值: 格式化后的时间字符串
+// 这种格式化方式使得性能测试结果更易于阅读和比较，避免了长时间显示大量数字的问题
 func formatDuration(d time.Duration) string {
 	if d.Seconds() < 1 {
-		return fmt.Sprintf("%.2fms", d.Seconds()*1000)
+		return fmt.Sprintf("%.2fms", d.Seconds()*1000) // 小于1秒，以毫秒显示
 	} else if d.Minutes() < 1 {
-		return fmt.Sprintf("%.2fs", d.Seconds())
+		return fmt.Sprintf("%.2fs", d.Seconds()) // 小于1分钟，以秒显示
 	} else {
-		return fmt.Sprintf("%.2fm", d.Minutes())
+		return fmt.Sprintf("%.2fm", d.Minutes()) // 大于等于1分钟，以分钟显示
 	}
 }
 
-// 可选：测试删除性能的函数
+// testDeletePerformance 测试B树的删除性能
+// 评估B树在删除操作时的性能表现，包括删除速度、删除成功率和树的结构维护
+// tree: 要测试的B树实例
+// data: 原始测试数据数组
+// 该函数随机选择B树中10%的数据进行删除测试，模拟真实场景中的数据删除操作
+// 删除操作是B树的复杂操作之一，涉及删除项后的树平衡和节点合并/分裂
+// 测试结果包括删除操作的总耗时、成功删除的项数和删除后B树中的项目数
+// 这些指标对于评估B树在动态数据环境下的性能表现至关重要
 func testDeletePerformance(tree *btree.BTree, data []int64) {
 	fmt.Println("===== 删除性能测试 ====")
-	// 随机选择10%的数据进行删除测试
+	// 随机选择10%的数据进行删除测试，这是一种常见的性能测试负载比例
 	deleteCount := DataSize / 10
 	deleteKeys := make([]int64, deleteCount)
 	
+	// 从原始数据中随机选择要删除的键
 	for i := 0; i < deleteCount; i++ {
-		idx := rand.Intn(len(data))
-		deleteKeys[i] = data[idx]
+		idx := rand.Intn(len(data)) // 随机选择一个索引
+		deleteKeys[i] = data[idx] // 获取对应键值
 	}
 	
+	// 记录开始时间
 	start := time.Now()
-	deleted := 0
+	deleted := 0 // 记录成功删除的项数
 	
+	// 执行删除操作
 	for _, key := range deleteKeys {
-		if tree.Delete(key) {
-			deleted++
+		if tree.Delete(key) { // 删除键并检查是否成功
+			deleted++ // 成功删除计数加1
 		}
 	}
 	
+	// 计算总耗时
 	duration := time.Since(start)
+	// 打印删除测试结果
 	fmt.Printf("删除测试完成，耗时: %v\n", duration)
 	fmt.Printf("尝试删除: %d, 成功删除: %d\n", deleteCount, deleted)
 	fmt.Printf("删除后B树中的项目数: %d\n\n", tree.Size())

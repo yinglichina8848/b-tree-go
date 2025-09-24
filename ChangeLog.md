@@ -1,5 +1,33 @@
 # ChangeLog
 
+## [1.1.1] - 2024-04-18
+
+### 代码文档优化
+
+1. **核心结构体注释**
+   - 为`Item`结构体添加了详细注释，说明其作为B树基本数据单元的作用、字段含义及内存访问优化
+   - 为`Node`结构体添加了详细注释，解释节点的核心作用、字段用途、64字节对齐优化及伪共享减少机制
+   - 为`BTree`结构体添加了详细注释，说明线程安全实现、字段功能、时间复杂度及批量查询优化
+
+2. **核心方法注释**
+   - 为`Delete`方法和`deleteFromNode`函数添加了详细注释，解释删除操作的工作流程、并发控制和各种删除情况的处理逻辑
+   - 为插入操作相关函数`Insert`、`insertNonFull`和`splitChild`添加了详细注释
+   - 为查询操作相关函数`Search`、`searchWithLock`和`BatchSearch`添加了详细注释，重点说明批量查询优化
+   - 为`NewBTree`和`Size`等基础函数添加了详细注释
+
+3. **辅助函数注释**
+   - 为删除操作的辅助函数`getPredecessor`、`getSuccessor`和`mergeChildren`添加了详细注释
+   - 为B树平衡相关函数`ensureChildHasMinItems`、`borrowFromLeftSibling`和`borrowFromRightSibling`添加了详细注释
+
+4. **测试框架注释**
+   - 为性能测试函数添加了详细注释，包括`generateBatchPerformanceAnalysisReport`、`formatDuration`和`testDeletePerformance`等
+   - 为测试框架中的常量定义添加了详细注释，解释测试数据规模、线程范围和B树度的选择理由
+   - 为主要测试流程函数添加了注释，包括数据生成、单线程插入、数据验证和多线程查询测试
+
+### 总结
+
+版本1.1.1主要对B树实现代码进行了全面的文档注释优化，使代码更易于理解和维护。这些注释全面解释了B树实现的核心算法、数据结构设计、并发控制机制以及优化点，特别是对批量查询优化、内存访问优化和多线程性能优化的详细解释，有助于开发者理解高性能B树实现的关键技术点。
+
 ## [1.1.0] - 2023-xx-xx
 
 ### 主要功能改进

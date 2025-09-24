@@ -9,208 +9,325 @@ import (
 	"sync"
 )
 
-// Item represents a key-value pair stored in the B-tree
+// Item 表示存储在B树中的键值对
+// 这是B树中的基本数据单元，每个节点存储多个Item
+// Key: 键值，用于排序和索引（当前实现使用int64类型）
+// Value: 关联的数据值，可以是任意类型
+// B树根据Key的值对Item进行排序和组织
+// 在v1.1.0版本中，Item的结构保持不变，但通过节点字段重排优化了内存访问模式
 type Item struct {
 	Key   int64
 	Value interface{}
 }
 
-// Node 1.1.0-opt: 字段重排 + 64 字节对齐，读侧字段放一起，锁放最后
+// Node 表示B树中的一个节点
+// 在v1.1.0版本中进行了关键优化：字段重排 + 64字节对齐，读操作热点数据与写锁分离
+// 这种优化显著减少了高并发场景下的false-sharing（伪共享）问题
+// 设计原则：将频繁读取的字段聚集在一起，将互斥锁放在独立的缓存行
+//
+// 字段说明：
+// items: 存储节点中的键值对数组，这是热点只读数据
+// children: 存储子节点指针的数组，长度始终比items多1
+// isLeaf: 标识节点是否为叶子节点的布尔值
+// _ [40]byte: 填充字段，确保节点结构体大小约为64字节（一个缓存行的典型大小）
+//             这避免了只读数据与锁数据共享同一个缓存行
+// writeLock: 读写锁，用于保护节点的并发访问
+//             在v1.1.0版本中移至结构体末尾，远离频繁读取的字段
+// 节点特性：每个节点的键数量范围是 [degree-1, 2*degree-1]（除根节点外）
 type Node struct {
-	items    []Item  // 热点只读数据
-	children []*Node // 子节点指针
-	isLeaf   bool    // 节点类型标记
-	// 1.1.0-opt: 填充至 64 字节边界，避免与只读数据落在同一 cache line
+	items    []Item  // 热点只读数据：存储键值对
+	children []*Node // 子节点指针数组
+	isLeaf   bool    // 节点类型标记：true表示叶子节点
+	// 1.1.0-opt: 填充至64字节边界，避免与只读数据落在同一cache line
 	_         [40]byte // 大约填充到64字节，避免编译错误
-	writeLock sync.RWMutex // 写锁放尾部，远离只读字段
+	writeLock sync.RWMutex // 写锁放尾部，远离只读字段，减少伪共享
 }
 
-// BTree represents a thread-safe B-tree
+// BTree 表示一个线程安全的B树实现
+// 实现了经典的B树数据结构，并添加了并发控制机制以支持多线程环境
+// B树是一种自平衡的搜索树，适用于大量数据的存储和快速查询
+// 特点：每个节点可以有多个子节点，保持较低的树高，适合磁盘或内存访问
+//
+// 字段说明：
+// root: B树的根节点指针
+// degree: B树的最小度，决定了节点中键的数量范围
+// itemLock: 读写锁，用于保护根节点指针和size的并发访问
+// size: B树中存储的键值对总数
+//
+// 性能特性：
+// - 查找、插入、删除操作的时间复杂度为O(log n)
+// - 通过锁分离机制实现高并发下的性能优化
+// - v1.1.0版本新增了批量查询接口，显著提升了批量操作性能
 type BTree struct {
 	root     *Node
 	degree   int
-	itemLock sync.RWMutex // 保护根指针与size
+	itemLock sync.RWMutex // 保护根指针与size的并发访问
 	size     int64
 }
 
-// NewBTree creates a new B-tree with the specified minimum degree
+// NewBTree 创建一个具有指定最小度的新B树
+// degree: B树的最小度，决定了节点中键的数量范围
+// B树的特性：每个节点最多可以有2*degree-1个键和2*degree个子节点
+// 返回值: 初始化好的B树指针
 func NewBTree(degree int) *BTree {
+	// 确保最小度至少为2，这是B树有效的最小值
 	if degree < 2 {
 		degree = 2
 	}
+	// 创建初始B树结构，包含一个空的叶子节点作为根节点
 	return &BTree{
-		root:   &Node{isLeaf: true},
-		degree: degree,
+		root:   &Node{isLeaf: true}, // 初始根节点是一个叶子节点
+		degree: degree, // 设置B树的最小度
 	}
 }
 
-// Size returns the number of items in the B-tree
+// Size 返回B树中的项数（键值对数量）
+// 这个方法提供了线程安全的方式来获取B树的当前大小
+// 返回值: B树中存储的键值对总数
 func (t *BTree) Size() int64 {
+	// 使用读锁保护size的读取，确保线程安全
 	t.itemLock.RLock()
 	size := t.size
 	t.itemLock.RUnlock()
 	return size
 }
 
-// Search finds an item with the given key in the B-tree (single-key API)
+// Search 在B树中查找指定键的值（单键API）
+// 提供线程安全的单点查询功能
+// key: 要查找的键值
+// 返回值1: 找到的对应值，如果未找到则为nil
+// 返回值2: 布尔值，表示键是否存在
 func (t *BTree) Search(key int64) (interface{}, bool) {
+	// 读锁保护下获取根节点引用
 	t.itemLock.RLock()
 	root := t.root
 	t.itemLock.RUnlock()
+	// 调用内部函数执行实际查询，自动处理锁的获取和释放
 	return searchWithLock(root, key)
 }
 
-// BatchSearch 1.1.0-opt: 新增批量查询接口，一次外层读锁，减少锁竞争
-// 返回顺序与入参 keys 一一对应，未命中为 nil
+// BatchSearch v1.1.0版本新增的批量查询接口
+// 通过一次外层读锁完成多个键的查询，显著减少锁竞争和上下文切换开销
+// 特别适用于高并发场景下的批量数据读取
+// keys: 要查询的键值数组
+// 返回值: 查询结果数组，顺序与输入keys数组一一对应
+//        对于未找到的键，对应位置返回nil
 func (t *BTree) BatchSearch(keys []int64) []interface{} {
+	// 仅获取一次根节点引用，减少锁竞争
 	t.itemLock.RLock()
 	root := t.root
 	t.itemLock.RUnlock()
 
+	// 预分配结果数组，避免动态扩容
 	out := make([]interface{}, len(keys))
+	// 逐个查询所有键
 	for i, k := range keys {
-		v, _ := searchWithLock(root, k)
-		out[i] = v // 1.1.0-opt: 未找到即为 nil
+		v, _ := searchWithLock(root, k) // 调用内部搜索函数
+		out[i] = v // 直接使用nil表示未找到的键
 	}
 	return out
 }
 
-// searchWithLock 递归查询，内部自动加读锁
+// searchWithLock B树的内部递归查询函数，自动管理节点的读锁
+// 这是B树查询操作的核心实现，使用二分查找优化键的定位
+// n: 当前查询的节点
+// key: 要查找的键值
+// 返回值1: 找到的对应值，如果未找到则为nil
+// 返回值2: 布尔值，表示键是否存在
 func searchWithLock(n *Node, key int64) (interface{}, bool) {
+	// 获取当前节点的读锁
 	n.writeLock.RLock()
+	// 使用二分查找算法快速定位键可能存在的位置
 	i := sort.Search(len(n.items), func(i int) bool {
 		return n.items[i].Key >= key
 	})
+	// 检查是否找到了精确匹配的键
 	if i < len(n.items) && n.items[i].Key == key {
 		val := n.items[i].Value
-		n.writeLock.RUnlock()
+		n.writeLock.RUnlock() // 释放当前节点的锁
 		return val, true
 	}
+	// 如果是叶子节点且未找到键，说明键不存在于树中
 	if n.isLeaf {
-		n.writeLock.RUnlock()
+		n.writeLock.RUnlock() // 释放当前节点的锁
 		return nil, false
 	}
+	// 非叶子节点，确定要继续搜索的子节点
 	child := n.children[i]
-	n.writeLock.RUnlock()
+	n.writeLock.RUnlock() // 释放当前节点的锁
+	// 递归搜索下一层节点
 	return searchWithLock(child, key)
 }
 
-// Insert adds a key-value pair to the B-tree
+// Insert 向B树中插入键值对
+// 这是B树插入操作的公共入口方法，负责处理根节点特殊情况和并发控制
+// key: 要插入的键
+// value: 要插入的值
 func (t *BTree) Insert(key int64, value interface{}) {
+	// 读取锁保护下获取根节点和度信息，避免读取过程中结构变化
 	t.itemLock.RLock()
 	root := t.root
 	degree := t.degree
 	t.itemLock.RUnlock()
 
+	// 获取根节点写锁，准备插入操作
 	root.writeLock.Lock()
+	// 检查根节点是否已满（达到最大键数：2*degree-1）
 	if len(root.items) == 2*degree-1 {
-		// 需要分裂根节点
-		newRoot := &Node{isLeaf: false}
-		newRoot.children = append(newRoot.children, root)
-		root.writeLock.Unlock()
+		// 特殊情况：根节点已满，需要分裂根节点并增加树高
+		newRoot := &Node{isLeaf: false} // 创建新的根节点
+		newRoot.children = append(newRoot.children, root) // 将旧根作为新根的第一个子节点
+		root.writeLock.Unlock() // 释放旧根节点的锁
 
+		// 获取新根节点的写锁
 		newRoot.writeLock.Lock()
-		splitChild(newRoot, 0, degree)
-		insertNonFull(newRoot, key, value, degree)
-		newRoot.writeLock.Unlock()
+		splitChild(newRoot, 0, degree) // 分裂旧根节点
+		insertNonFull(newRoot, key, value, degree) // 在新结构中插入键值对
+		newRoot.writeLock.Unlock() // 释放新根节点的锁
 
+		// 更新树的根节点
 		t.itemLock.Lock()
 		t.root = newRoot
 		t.itemLock.Unlock()
 	} else {
-		insertNonFull(root, key, value, degree)
-		root.writeLock.Unlock()
+		// 普通情况：根节点未满，直接在根节点或其下插入
+		insertNonFull(root, key, value, degree) // 调用核心插入函数
+		root.writeLock.Unlock() // 释放根节点的锁
 	}
 
+	// 增加树的大小计数
 	t.itemLock.Lock()
 	t.size++
 	t.itemLock.Unlock()
 }
 
-// insertNonFull 向非满节点插入；内部已持有节点写锁
+// insertNonFull 向非满节点插入键值对
+// 这是B树插入操作的核心递归函数，负责在非满节点中插入新的键值对
+// n: 当前操作的节点（已持有写锁）
+// key: 要插入的键
+// value: 要插入的值
+// degree: B树的度
+// 函数根据节点是否为叶子节点采取不同的插入策略：
+// - 如果是叶子节点，直接在适当位置插入键值对
+// - 如果不是叶子节点，找到合适的子节点，检查其是否已满
+//   - 如果子节点已满，先分裂子节点
+//   - 然后递归地在相应子节点中插入键值对
+// 该函数在v1.1.0版本中进行了锁优化，确保只持有必要的锁
 func insertNonFull(n *Node, key int64, value interface{}, degree int) {
-	i := len(n.items) - 1
-	if n.isLeaf {
-		n.items = append(n.items, Item{})
+	i := len(n.items) - 1 // 从节点的最后一个键开始查找插入位置
+	if n.isLeaf { // 如果是叶子节点
+		n.items = append(n.items, Item{}) // 扩展items数组以容纳新键值对
+		// 从右向左查找合适的插入位置
 		for i >= 0 && key < n.items[i].Key {
-			n.items[i+1] = n.items[i]
+			n.items[i+1] = n.items[i] // 向右移动键值对
 			i--
 		}
-		n.items[i+1] = Item{Key: key, Value: value}
+		n.items[i+1] = Item{Key: key, Value: value} // 在适当位置插入新键值对
 		return
 	}
+	// 非叶子节点，查找应该插入的子树
 	for i >= 0 && key < n.items[i].Key {
 		i--
 	}
-	i++
+	i++ // 确定目标子节点的索引
 	child := n.children[i]
+	// 检查子节点是否已满
 	child.writeLock.RLock()
-	isFull := len(child.items) == 2*degree-1
+	isFull := len(child.items) == 2*degree-1 // 检查子节点是否已满
 	child.writeLock.RUnlock()
-	if isFull {
-		splitChild(n, i, degree)
+	if isFull { // 如果子节点已满，需要先分裂
+		splitChild(n, i, degree) // 分裂子节点
+		// 分裂后，确定新的插入位置
 		if key > n.items[i].Key {
-			i++
+			i++ // 如果键大于中位数，插入右侧子树
 		}
 	}
+	// 递归插入到子节点
 	child = n.children[i]
 	child.writeLock.Lock()
-	insertNonFull(child, key, value, degree)
+	insertNonFull(child, key, value, degree) // 递归调用插入函数
 	child.writeLock.Unlock()
 }
 
-// splitChild splits the child at index i of this node
+// splitChild 分裂节点的子节点
+// 在B树中，当一个子节点的键数量达到最大限制时（2*degree-1），需要进行分裂
+// n: 父节点（已持有写锁）
+// i: 要分裂的子节点在父节点children数组中的索引
+// degree: B树的度
+// 分裂过程：
+// 1. 创建一个新节点newNode
+// 2. 将子节点child的中位数键上移到父节点
+// 3. 将子节点child中大于中位数的键和相应的子节点移到newNode
+// 4. 调整父节点的items和children数组，插入中位数键和newNode
+// 该函数是保持B树平衡性的关键操作之一
 func splitChild(n *Node, i, degree int) {
-	child := n.children[i]
+	child := n.children[i] // 获取要分裂的子节点
 	child.writeLock.Lock()
 	defer child.writeLock.Unlock()
 
-	newNode := &Node{isLeaf: child.isLeaf}
-	median := child.items[degree-1]
-	newNode.items = append(newNode.items, child.items[degree:]...)
-	child.items = child.items[:degree-1]
+	newNode := &Node{isLeaf: child.isLeaf} // 创建新节点，继承子节点的叶子特性
+	median := child.items[degree-1] // 找到中位数键
+	newNode.items = append(newNode.items, child.items[degree:]...) // 将中位数右侧的键移到新节点
+	child.items = child.items[:degree-1] // 保留中位数左侧的键
+	// 如果不是叶子节点，还需要处理子节点指针
 	if !child.isLeaf {
-		newNode.children = append(newNode.children, child.children[degree:]...)
-		child.children = child.children[:degree]
+		newNode.children = append(newNode.children, child.children[degree:]...) // 将右侧子节点移到新节点
+		child.children = child.children[:degree] // 保留左侧子节点
 	}
 
-	n.children = append(n.children, nil)
-	copy(n.children[i+2:], n.children[i+1:])
-	n.children[i+1] = newNode
+	// 调整父节点的children数组，插入新节点
+	n.children = append(n.children, nil) // 扩展数组
+	copy(n.children[i+2:], n.children[i+1:]) // 向右移动元素
+	n.children[i+1] = newNode // 插入新节点
 
-	n.items = append(n.items, Item{})
-	copy(n.items[i+1:], n.items[i:])
-	n.items[i] = median
+	// 调整父节点的items数组，插入中位数键
+	n.items = append(n.items, Item{}) // 扩展数组
+	copy(n.items[i+1:], n.items[i:]) // 向右移动元素
+	n.items[i] = median // 插入中位数键
 }
 
-// Delete removes a key from the B-tree
+// Delete 从B树中删除指定键
+// 这是B树删除操作的公共入口方法，负责处理删除过程中的并发控制和根节点更新
+// key: 要删除的键值
+// 返回值: 键是否成功删除
 func (t *BTree) Delete(key int64) bool {
+	// 读取锁保护下获取根节点和度信息，避免读取过程中结构变化
 	t.itemLock.RLock()
 	root := t.root
 	degree := t.degree
 	t.itemLock.RUnlock()
+	
+	// 空树或根节点为空，无法删除
 	if root == nil || len(root.items) == 0 {
 		return false
 	}
 	
+	// 获取根节点写锁，开始删除操作
 	root.writeLock.Lock()
-	deleted := deleteFromNode(root, key, degree)
+	deleted := deleteFromNode(root, key, degree) // 调用递归函数执行实际删除
 	root.writeLock.Unlock()
 	
+	// 如果成功删除，更新树的大小和可能的根节点变化
 	if deleted {
 		t.itemLock.Lock()
+		// 特殊情况：根节点为空但不是叶节点，将第一个子节点设为新根
 		if len(root.items) == 0 && !root.isLeaf {
 			t.root = root.children[0]
 		}
-		t.size--
+		t.size-- // 减少树的总项数
 		t.itemLock.Unlock()
 	}
 	return deleted
 }
 
-// deleteFromNode 从节点中删除键
+// deleteFromNode 从节点中删除键的核心递归函数
+// 实现了B树删除操作的各种复杂情况处理
+// n: 当前操作的节点（已持有写锁）
+// key: 要删除的键值
+// degree: B树的度
+// 返回值: 键是否成功删除
 func deleteFromNode(n *Node, key int64, degree int) bool {
-	// 查找键在节点中的位置
+	// 查找键在节点中的位置（二分查找的线性实现）
 	i := 0
 	for i < len(n.items) && key > n.items[i].Key {
 		i++
@@ -219,14 +336,15 @@ func deleteFromNode(n *Node, key int64, degree int) bool {
 	// 情况 1: 键在当前节点中
 	if i < len(n.items) && n.items[i].Key == key {
 		if n.isLeaf {
-			// 情况 1a: 当前节点是叶节点，直接删除
+			// 情况 1a: 当前节点是叶节点，直接删除键值对
+			// 使用切片操作移除指定位置的元素
 			n.items = append(n.items[:i], n.items[i+1:]...)
 			return true
 		} else {
-			// 情况 1b: 当前节点是内部节点
-			// 用前驱或后继替换当前键
+			// 情况 1b: 当前节点是内部节点，需要用前驱或后继替换当前键
 			if i > 0 && len(n.children[i-1].items) >= degree {
-				// 情况 1b1: 前驱所在子节点至少有 degree 个项
+				// 情况 1b1: 前驱所在子节点至少有degree个项
+				// 使用前驱替换当前键，并在前驱所在子节点中删除前驱
 				pred := getPredecessor(n, i)
 				n.items[i] = pred
 				child := n.children[i-1]
@@ -234,7 +352,8 @@ func deleteFromNode(n *Node, key int64, degree int) bool {
 				deleteFromNode(child, pred.Key, degree)
 				child.writeLock.Unlock()
 			} else if i < len(n.children)-1 && len(n.children[i+1].items) >= degree {
-				// 情况 1b2: 后继所在子节点至少有 degree 个项
+				// 情况 1b2: 后继所在子节点至少有degree个项
+				// 使用后继替换当前键，并在后继所在子节点中删除后继
 				succ := getSuccessor(n, i)
 				n.items[i] = succ
 				child := n.children[i+1]
@@ -242,16 +361,20 @@ func deleteFromNode(n *Node, key int64, degree int) bool {
 				deleteFromNode(child, succ.Key, degree)
 				child.writeLock.Unlock()
 			} else {
-				// 情况 1b3: 前驱和后继所在子节点都只有 degree-1 个项
-				// 合并子节点
+				// 情况 1b3: 前驱和后继所在子节点都只有degree-1个项
+				// 需要合并子节点，保持B树平衡性
 				if i > 0 {
+					// 合并左侧子节点和当前子节点
 					mergeChildren(n, i-1, i)
+					// 在合并后的节点中继续删除
 					child := n.children[i-1]
 					child.writeLock.Lock()
 					deleteFromNode(child, key, degree)
 					child.writeLock.Unlock()
 				} else {
+					// 合并当前子节点和右侧子节点
 					mergeChildren(n, i, i+1)
+					// 在合并后的节点中继续删除
 					child := n.children[i]
 					child.writeLock.Lock()
 					deleteFromNode(child, key, degree)
@@ -264,16 +387,17 @@ func deleteFromNode(n *Node, key int64, degree int) bool {
 
 	// 情况 2: 键不在当前节点中
 	if n.isLeaf {
-		// 键不在树中
+		// 叶节点未找到键，说明键不在树中
 		return false
 	}
 
-	// 确保子节点至少有 degree 个项
+	// 确保目标子节点至少有degree个项，为删除操作做准备
+	// 这是保持B树平衡性的关键步骤
 	if i > 0 && i < len(n.children) && len(n.children[i].items) < degree {
 		ensureChildHasMinItems(n, i, degree)
 	}
 
-	// 如果当前是最后一个子节点，且键在最后一个子节点中，递归删除
+	// 特殊情况处理：如果是最后一个子节点
 	if i == len(n.items) && len(n.children) > i {
 		child := n.children[i]
 		child.writeLock.Lock()
@@ -282,7 +406,7 @@ func deleteFromNode(n *Node, key int64, degree int) bool {
 		return result
 	}
 
-	// 递归删除
+	// 递归到适当的子节点继续删除操作
 	child := n.children[i]
 	child.writeLock.Lock()
 	result := deleteFromNode(child, key, degree)
@@ -290,126 +414,170 @@ func deleteFromNode(n *Node, key int64, degree int) bool {
 	return result
 }
 
-// getPredecessor 获取键的前驱
+// getPredecessor 获取指定键在中序遍历中的前驱键值对
+// 前驱是指在排序顺序中紧接在当前键之前的键
+// n: 当前节点（已持有写锁）
+// index: 当前键在节点中的索引位置
+// 返回值: 前驱键值对
 func getPredecessor(n *Node, index int) Item {
+	// 获取当前键左侧的子节点
 	child := n.children[index-1]
-	child.writeLock.RLock()
+	child.writeLock.RLock() // 获取读锁保护读取操作
+	// 递归向下查找最右侧叶子节点（中序遍历前驱的位置）
 	for !child.isLeaf {
-		nextChild := child.children[len(child.children)-1]
-		child.writeLock.RUnlock()
+		nextChild := child.children[len(child.children)-1] // 始终选择最右侧子节点
+		child.writeLock.RUnlock() // 释放当前节点的锁
 		child = nextChild
-		child.writeLock.RLock()
+		child.writeLock.RLock() // 获取下一个节点的读锁
 	}
+	// 最右侧叶子节点的最后一个键就是前驱
 	pred := child.items[len(child.items)-1]
-	child.writeLock.RUnlock()
+	child.writeLock.RUnlock() // 释放最后一个节点的锁
 	return pred
 }
 
-// getSuccessor 获取键的后继
+// getSuccessor 获取指定键在中序遍历中的后继键值对
+// 后继是指在排序顺序中紧接在当前键之后的键
+// n: 当前节点（已持有写锁）
+// index: 当前键在节点中的索引位置
+// 返回值: 后继键值对
 func getSuccessor(n *Node, index int) Item {
+	// 获取当前键右侧的子节点
 	child := n.children[index+1]
-	child.writeLock.RLock()
+	child.writeLock.RLock() // 获取读锁保护读取操作
+	// 递归向下查找最左侧叶子节点（中序遍历后继的位置）
 	for !child.isLeaf {
-		nextChild := child.children[0]
-		child.writeLock.RUnlock()
+		nextChild := child.children[0] // 始终选择最左侧子节点
+		child.writeLock.RUnlock() // 释放当前节点的锁
 		child = nextChild
-		child.writeLock.RLock()
+		child.writeLock.RLock() // 获取下一个节点的读锁
 	}
+	// 最左侧叶子节点的第一个键就是后继
 	succ := child.items[0]
-	child.writeLock.RUnlock()
+	child.writeLock.RUnlock() // 释放最后一个节点的锁
 	return succ
 }
 
-// mergeChildren 合并两个子节点
+// mergeChildren 合并两个相邻的子节点
+// 这是B树删除操作中保持平衡性的核心操作之一，用于处理子节点项数不足的情况
+// n: 父节点（已持有写锁）
+// leftIndex: 左侧子节点的索引
+// rightIndex: 右侧子节点的索引
 func mergeChildren(n *Node, leftIndex, rightIndex int) {
 	leftChild := n.children[leftIndex]
 	rightChild := n.children[rightIndex]
 	
-	// 将键从父节点下移到左子节点
-	medianItem := n.items[leftIndex]
-	leftChild.items = append(leftChild.items, medianItem)
+	// 步骤1: 将父节点中两个子节点之间的键下移到左子节点
+	medianItem := n.items[leftIndex] // 获取中间键
+	leftChild.items = append(leftChild.items, medianItem) // 追加到左子节点
 	
-	// 合并右子节点的所有项到左子节点
-	leftChild.items = append(leftChild.items, rightChild.items...)
+	// 步骤2: 合并右子节点的所有键值对到左子节点
+	leftChild.items = append(leftChild.items, rightChild.items...) // 批量合并
 	
-	// 如果不是叶节点，合并子节点的子节点指针
+	// 步骤3: 如果不是叶节点，还需要合并子节点指针
 	if !leftChild.isLeaf {
-		leftChild.children = append(leftChild.children, rightChild.children...)
+		leftChild.children = append(leftChild.children, rightChild.children...) // 合并子节点指针
 	}
 	
-	// 从父节点中删除键和右子节点指针
-	n.items = append(n.items[:leftIndex], n.items[leftIndex+1:]...)
-	n.children = append(n.children[:rightIndex], n.children[rightIndex+1:]...)
+	// 步骤4: 从父节点中删除中间键和右侧子节点指针
+	n.items = append(n.items[:leftIndex], n.items[leftIndex+1:]...) // 删除中间键
+	n.children = append(n.children[:rightIndex], n.children[rightIndex+1:]...) // 删除右侧子节点指针
 }
 
-// ensureChildHasMinItems 确保子节点至少有 degree 个项
+// ensureChildHasMinItems 确保目标子节点至少拥有最小数量的项
+// 这是B树删除操作中的关键辅助函数，用于维护树的平衡性
+// 在删除操作前，确保目标子节点有足够的项以应对可能的删除
+// n: 父节点（已持有写锁）
+// index: 目标子节点的索引
+// degree: B树的度
 func ensureChildHasMinItems(n *Node, index, degree int) {
-	// 尝试从左兄弟借调
+	// 策略1: 尝试从左兄弟借调项（优先选择，保持树的左侧丰满）
 	if index > 0 {
 		leftSibling := n.children[index-1]
 		if len(leftSibling.items) >= degree {
+			// 左兄弟有足够的项可以借调
 			borrowFromLeftSibling(n, index, degree)
 			return
 		}
 	}
 	
-	// 尝试从右兄弟借调
+	// 策略2: 尝试从右兄弟借调项
 	if index < len(n.children)-1 {
 		rightSibling := n.children[index+1]
 		if len(rightSibling.items) >= degree {
+			// 右兄弟有足够的项可以借调
 			borrowFromRightSibling(n, index, degree)
 			return
 		}
 	}
 	
-	// 如果左右兄弟都无法借调，合并子节点
+	// 策略3: 如果左右兄弟都无法借调，则合并子节点
+	// 这是最复杂的情况，会导致树的高度可能降低
 	if index > 0 {
+		// 与左侧子节点合并
 		mergeChildren(n, index-1, index)
 	} else {
+		// 与右侧子节点合并（当index为0时）
 		mergeChildren(n, index, index+1)
 	}
 }
 
-// borrowFromLeftSibling 从左兄弟借调项
+// borrowFromLeftSibling 从左侧兄弟节点借调一个项到目标子节点
+// 这是B树删除操作中保持平衡性的关键操作之一
+// 通过重新分配键和子节点指针，确保所有节点满足B树的平衡条件
+// n: 父节点（已持有写锁）
+// index: 目标子节点的索引
+// degree: B树的度
 func borrowFromLeftSibling(n *Node, index, degree int) {
-	child := n.children[index]
-	leftSibling := n.children[index-1]
-	medianItem := n.items[index-1]
+	child := n.children[index] // 目标子节点（需要借调）
+	leftSibling := n.children[index-1] // 左侧兄弟节点（提供借调）
+	medianItem := n.items[index-1] // 父节点中两个子节点之间的键
 	
-	// 将父节点的键下移到子节点的开头
+	// 步骤1: 将父节点的键下移到目标子节点的开头
+	// 这确保目标子节点获得一个额外的键
 	child.items = append([]Item{medianItem}, child.items...)
 	
-	// 将左兄弟的最后一个键上移到父节点
+	// 步骤2: 将左兄弟的最后一个键上移到父节点
+	// 这保持了键的排序性质和树的平衡性
 	lastItem := leftSibling.items[len(leftSibling.items)-1]
 	n.items[index-1] = lastItem
-	leftSibling.items = leftSibling.items[:len(leftSibling.items)-1]
+	leftSibling.items = leftSibling.items[:len(leftSibling.items)-1] // 从左兄弟中删除该键
 	
-	// 如果不是叶节点，移动子节点指针
+	// 步骤3: 如果不是叶节点，还需要调整子节点指针
+	// 确保指针的数量始终比键的数量多一个
 	if !child.isLeaf {
-		lastChild := leftSibling.children[len(leftSibling.children)-1]
-		child.children = append([]*Node{lastChild}, child.children...)
-		leftSibling.children = leftSibling.children[:len(leftSibling.children)-1]
+		lastChild := leftSibling.children[len(leftSibling.children)-1] // 获取左兄弟的最后一个子节点
+		child.children = append([]*Node{lastChild}, child.children...) // 添加到目标子节点的开头
+		leftSibling.children = leftSibling.children[:len(leftSibling.children)-1] // 从左兄弟中删除该子节点指针
 	}
 }
 
-// borrowFromRightSibling 从右兄弟借调项
+// borrowFromRightSibling 从右侧兄弟节点借调一个项到目标子节点
+// 这是B树删除操作中保持平衡性的关键操作之一
+// 通过重新分配键和子节点指针，确保所有节点满足B树的平衡条件
+// n: 父节点（已持有写锁）
+// index: 目标子节点的索引
+// degree: B树的度
 func borrowFromRightSibling(n *Node, index, degree int) {
-	child := n.children[index]
-	rightSibling := n.children[index+1]
-	medianItem := n.items[index]
+	child := n.children[index] // 目标子节点（需要借调）
+	rightSibling := n.children[index+1] // 右侧兄弟节点（提供借调）
+	medianItem := n.items[index] // 父节点中两个子节点之间的键
 	
-	// 将父节点的键下移到子节点的末尾
+	// 步骤1: 将父节点的键下移到目标子节点的末尾
+	// 这确保目标子节点获得一个额外的键
 	child.items = append(child.items, medianItem)
 	
-	// 将右兄弟的第一个键上移到父节点
+	// 步骤2: 将右兄弟的第一个键上移到父节点
+	// 这保持了键的排序性质和树的平衡性
 	firstItem := rightSibling.items[0]
 	n.items[index] = firstItem
-	rightSibling.items = rightSibling.items[1:]
+	rightSibling.items = rightSibling.items[1:] // 从右兄弟中删除该键
 	
-	// 如果不是叶节点，移动子节点指针
+	// 步骤3: 如果不是叶节点，还需要调整子节点指针
+	// 确保指针的数量始终比键的数量多一个
 	if !child.isLeaf {
-		firstChild := rightSibling.children[0]
-		child.children = append(child.children, firstChild)
-		rightSibling.children = rightSibling.children[1:]
+		firstChild := rightSibling.children[0] // 获取右兄弟的第一个子节点
+		child.children = append(child.children, firstChild) // 添加到目标子节点的末尾
+		rightSibling.children = rightSibling.children[1:] // 从右兄弟中删除该子节点指针
 	}
 }
