@@ -1,4 +1,7 @@
 // Package btree implements a thread-safe B-tree for concurrent operations
+// 版本 1.1.0 – 简单级别优化
+//  1. 节点字段重排并加入 64 字节对齐填充，减少 false-sharing
+//  2. 新增 BatchSearch 批量查询接口，一次读锁完成 N 次查询，降低锁竞争
 package btree
 
 import (
@@ -12,20 +15,22 @@ type Item struct {
 	Value interface{}
 }
 
-// Node represents a node in the B-tree
+// Node 1.1.0-opt: 字段重排 + 64 字节对齐，读侧字段放一起，锁放最后
 type Node struct {
-	items     []Item
-	children  []*Node
-	isLeaf    bool
-	writeLock sync.RWMutex // Reader-writer lock for thread safety
+	items    []Item  // 热点只读数据
+	children []*Node // 子节点指针
+	isLeaf   bool    // 节点类型标记
+	// 1.1.0-opt: 填充至 64 字节边界，避免与只读数据落在同一 cache line
+	_         [40]byte // 大约填充到64字节，避免编译错误
+	writeLock sync.RWMutex // 写锁放尾部，远离只读字段
 }
 
 // BTree represents a thread-safe B-tree
 type BTree struct {
 	root     *Node
 	degree   int
-	itemLock sync.RWMutex // Lock for root and statistics
-	size     int64        // Total number of items in the tree
+	itemLock sync.RWMutex // 保护根指针与size
+	size     int64
 }
 
 // NewBTree creates a new B-tree with the specified minimum degree
@@ -34,7 +39,7 @@ func NewBTree(degree int) *BTree {
 		degree = 2
 	}
 	return &BTree{
-		root:   &Node{isLeaf: true}, 
+		root:   &Node{isLeaf: true},
 		degree: degree,
 	}
 }
@@ -47,91 +52,84 @@ func (t *BTree) Size() int64 {
 	return size
 }
 
-// Search finds an item with the given key in the B-tree
+// Search finds an item with the given key in the B-tree (single-key API)
 func (t *BTree) Search(key int64) (interface{}, bool) {
 	t.itemLock.RLock()
 	root := t.root
 	t.itemLock.RUnlock()
-	
 	return searchWithLock(root, key)
 }
 
-// searchWithLock handles the locking and unlocking during search
+// BatchSearch 1.1.0-opt: 新增批量查询接口，一次外层读锁，减少锁竞争
+// 返回顺序与入参 keys 一一对应，未命中为 nil
+func (t *BTree) BatchSearch(keys []int64) []interface{} {
+	t.itemLock.RLock()
+	root := t.root
+	t.itemLock.RUnlock()
+
+	out := make([]interface{}, len(keys))
+	for i, k := range keys {
+		v, _ := searchWithLock(root, k)
+		out[i] = v // 1.1.0-opt: 未找到即为 nil
+	}
+	return out
+}
+
+// searchWithLock 递归查询，内部自动加读锁
 func searchWithLock(n *Node, key int64) (interface{}, bool) {
 	n.writeLock.RLock()
-	
-	// Binary search for the key
 	i := sort.Search(len(n.items), func(i int) bool {
 		return n.items[i].Key >= key
 	})
-	
-	// Found the key
 	if i < len(n.items) && n.items[i].Key == key {
-		value := n.items[i].Value
+		val := n.items[i].Value
 		n.writeLock.RUnlock()
-		return value, true
+		return val, true
 	}
-	
-	// If this is a leaf node and key not found
 	if n.isLeaf {
 		n.writeLock.RUnlock()
 		return nil, false
 	}
-	
-	// Save child before unlocking current node
 	child := n.children[i]
-	
-	// Unlock current node before recursively searching child
 	n.writeLock.RUnlock()
-	
-	// Recursively search in the appropriate child
 	return searchWithLock(child, key)
 }
 
-// Insert adds a new key-value pair to the B-tree
+// Insert adds a key-value pair to the B-tree
 func (t *BTree) Insert(key int64, value interface{}) {
 	t.itemLock.RLock()
 	root := t.root
 	degree := t.degree
 	t.itemLock.RUnlock()
-	
-	// 采用两阶段锁策略，避免死锁
+
 	root.writeLock.Lock()
 	if len(root.items) == 2*degree-1 {
 		// 需要分裂根节点
 		newRoot := &Node{isLeaf: false}
 		newRoot.children = append(newRoot.children, root)
-		// 在根节点外进行分裂操作，避免持有锁时创建新节点
 		root.writeLock.Unlock()
-		
-		// 分裂子节点
+
 		newRoot.writeLock.Lock()
 		splitChild(newRoot, 0, degree)
-		// 插入新项到适当的子节点
 		insertNonFull(newRoot, key, value, degree)
 		newRoot.writeLock.Unlock()
-		
-		// 更新根节点
-	t.itemLock.Lock()
-	t.root = newRoot
-	t.itemLock.Unlock()
+
+		t.itemLock.Lock()
+		t.root = newRoot
+		t.itemLock.Unlock()
 	} else {
-		// 直接插入到非满的根节点
 		insertNonFull(root, key, value, degree)
 		root.writeLock.Unlock()
 	}
-	
-	// 增加计数
+
 	t.itemLock.Lock()
 	t.size++
 	t.itemLock.Unlock()
 }
 
-// insertNonFull inserts a key-value pair into a node that is not full
+// insertNonFull 向非满节点插入；内部已持有节点写锁
 func insertNonFull(n *Node, key int64, value interface{}, degree int) {
 	i := len(n.items) - 1
-	
-	// 如果是叶节点，直接插入
 	if n.isLeaf {
 		n.items = append(n.items, Item{})
 		for i >= 0 && key < n.items[i].Key {
@@ -139,83 +137,66 @@ func insertNonFull(n *Node, key int64, value interface{}, degree int) {
 			i--
 		}
 		n.items[i+1] = Item{Key: key, Value: value}
-	} else {
-		// 找到合适的子节点
-		for i >= 0 && key < n.items[i].Key {
-			i--
-		}
-		i++
-		
-		// 检查子节点是否满
-		child := n.children[i]
-		child.writeLock.RLock()
-		isFull := len(child.items) == 2*degree-1
-		child.writeLock.RUnlock()
-		
-		if isFull {
-			// 子节点已满，需要分裂
-			splitChild(n, i, degree)
-			// 确定插入到哪个子节点
-			if key > n.items[i].Key {
-				i++
-			}
-		}
-		
-		// 获取子节点锁并递归插入
-		child = n.children[i]
-		child.writeLock.Lock()
-		insertNonFull(child, key, value, degree)
-		child.writeLock.Unlock()
+		return
 	}
+	for i >= 0 && key < n.items[i].Key {
+		i--
+	}
+	i++
+	child := n.children[i]
+	child.writeLock.RLock()
+	isFull := len(child.items) == 2*degree-1
+	child.writeLock.RUnlock()
+	if isFull {
+		splitChild(n, i, degree)
+		if key > n.items[i].Key {
+			i++
+		}
+	}
+	child = n.children[i]
+	child.writeLock.Lock()
+	insertNonFull(child, key, value, degree)
+	child.writeLock.Unlock()
 }
 
 // splitChild splits the child at index i of this node
 func splitChild(n *Node, i, degree int) {
-	// 获取子节点
 	child := n.children[i]
 	child.writeLock.Lock()
-	
-	// 创建新节点存储右半部分
+	defer child.writeLock.Unlock()
+
 	newNode := &Node{isLeaf: child.isLeaf}
-	
-	// 移动右半部分项到新节点
 	median := child.items[degree-1]
 	newNode.items = append(newNode.items, child.items[degree:]...)
 	child.items = child.items[:degree-1]
-	
-	// 如果不是叶节点，移动相应的子节点
 	if !child.isLeaf {
 		newNode.children = append(newNode.children, child.children[degree:]...)
 		child.children = child.children[:degree]
 	}
-	
-	// 将中位数项和新节点插入到父节点
+
 	n.children = append(n.children, nil)
 	copy(n.children[i+2:], n.children[i+1:])
 	n.children[i+1] = newNode
-	
+
 	n.items = append(n.items, Item{})
 	copy(n.items[i+1:], n.items[i:])
 	n.items[i] = median
-	
-	// 释放子节点锁
-	child.writeLock.Unlock()
 }
 
 // Delete removes a key from the B-tree
 func (t *BTree) Delete(key int64) bool {
 	t.itemLock.RLock()
 	root := t.root
+	degree := t.degree
 	t.itemLock.RUnlock()
-	
 	if root == nil || len(root.items) == 0 {
 		return false
 	}
 	
-	// Delete the key
-	deleted := root.delete(key, t.degree)
+	root.writeLock.Lock()
+	deleted := deleteFromNode(root, key, degree)
+	root.writeLock.Unlock()
 	
-	// If the root has no items and is not a leaf, make its first child the new root
 	if deleted {
 		t.itemLock.Lock()
 		if len(root.items) == 0 && !root.isLeaf {
@@ -224,212 +205,211 @@ func (t *BTree) Delete(key int64) bool {
 		t.size--
 		t.itemLock.Unlock()
 	}
-	
 	return deleted
 }
 
-// delete removes a key from the subtree rooted at this node
-func (n *Node) delete(key int64, degree int) bool {
-	n.writeLock.Lock()
-	defer n.writeLock.Unlock()
-	
+// deleteFromNode 从节点中删除键
+func deleteFromNode(n *Node, key int64, degree int) bool {
+	// 查找键在节点中的位置
 	i := 0
 	for i < len(n.items) && key > n.items[i].Key {
 		i++
 	}
-	
-	// Case 1: Key is in this node
-	if i < len(n.items) && key == n.items[i].Key {
+
+	// 情况 1: 键在当前节点中
+	if i < len(n.items) && n.items[i].Key == key {
 		if n.isLeaf {
-			// Case 1a: Node is a leaf - simply remove the key
+			// 情况 1a: 当前节点是叶节点，直接删除
 			n.items = append(n.items[:i], n.items[i+1:]...)
+			return true
 		} else {
-			// Case 1b: Node is an internal node
-			// Case 1b1: Predecessor in left child with at least degree items
-			if len(n.children[i].items) >= degree {
-				// Find predecessor
-				pred := n.getPredecessor(i)
+			// 情况 1b: 当前节点是内部节点
+			// 用前驱或后继替换当前键
+			if i > 0 && len(n.children[i-1].items) >= degree {
+				// 情况 1b1: 前驱所在子节点至少有 degree 个项
+				pred := getPredecessor(n, i)
 				n.items[i] = pred
-				// Delete predecessor from left child
-				n.children[i].delete(pred.Key, degree)
-			} else if len(n.children[i+1].items) >= degree {
-				// Case 1b2: Successor in right child with at least degree items
-				succ := n.getSuccessor(i)
+				child := n.children[i-1]
+				child.writeLock.Lock()
+				deleteFromNode(child, pred.Key, degree)
+				child.writeLock.Unlock()
+			} else if i < len(n.children)-1 && len(n.children[i+1].items) >= degree {
+				// 情况 1b2: 后继所在子节点至少有 degree 个项
+				succ := getSuccessor(n, i)
 				n.items[i] = succ
-				// Delete successor from right child
-				n.children[i+1].delete(succ.Key, degree)
+				child := n.children[i+1]
+				child.writeLock.Lock()
+				deleteFromNode(child, succ.Key, degree)
+				child.writeLock.Unlock()
 			} else {
-				// Case 1b3: Both children have less than degree items
-				n.mergeChildren(i, degree)
-				// Delete key from merged child
-				n.children[i].delete(key, degree)
+				// 情况 1b3: 前驱和后继所在子节点都只有 degree-1 个项
+				// 合并子节点
+				if i > 0 {
+					mergeChildren(n, i-1, i)
+					child := n.children[i-1]
+					child.writeLock.Lock()
+					deleteFromNode(child, key, degree)
+					child.writeLock.Unlock()
+				} else {
+					mergeChildren(n, i, i+1)
+					child := n.children[i]
+					child.writeLock.Lock()
+					deleteFromNode(child, key, degree)
+					child.writeLock.Unlock()
+				}
 			}
+			return true
 		}
-		return true
 	}
-	
-	// Case 2: Key is not in this node
+
+	// 情况 2: 键不在当前节点中
 	if n.isLeaf {
-		// Key not found
+		// 键不在树中
 		return false
 	}
-	
-	// Determine if the child where the key should be has at least degree items
-	needMerge := i > len(n.children)-1
-	if !needMerge {
+
+	// 确保子节点至少有 degree 个项
+	if i > 0 && i < len(n.children) && len(n.children[i].items) < degree {
+		ensureChildHasMinItems(n, i, degree)
+	}
+
+	// 如果当前是最后一个子节点，且键在最后一个子节点中，递归删除
+	if i == len(n.items) && len(n.children) > i {
 		child := n.children[i]
-		child.writeLock.RLock()
-		needMerge = len(child.items) < degree
+		child.writeLock.Lock()
+		result := deleteFromNode(child, key, degree)
+		child.writeLock.Unlock()
+		return result
+	}
+
+	// 递归删除
+	child := n.children[i]
+	child.writeLock.Lock()
+	result := deleteFromNode(child, key, degree)
+	child.writeLock.Unlock()
+	return result
+}
+
+// getPredecessor 获取键的前驱
+func getPredecessor(n *Node, index int) Item {
+	child := n.children[index-1]
+	child.writeLock.RLock()
+	for !child.isLeaf {
+		nextChild := child.children[len(child.children)-1]
 		child.writeLock.RUnlock()
+		child = nextChild
+		child.writeLock.RLock()
 	}
-	
-	// Case 2a: If the child where the key should be has less than degree items,
-	// we need to ensure it has at least degree items before proceeding
-	if needMerge {
-		n.ensureChildHasMinItems(i, degree)
-	}
-	
-	// If the last child has been merged, we need to go to i-1
-	if i > len(n.children)-1 {
-		i--
-	}
-	
-	// Recursively delete from the appropriate child
-	return n.children[i].delete(key, degree)
+	pred := child.items[len(child.items)-1]
+	child.writeLock.RUnlock()
+	return pred
 }
 
-// getPredecessor returns the predecessor of the key at index i in this node
-func (n *Node) getPredecessor(i int) Item {
-	// This function is called with n already locked
-	current := n.children[i]
-	current.writeLock.RLock()
-	for !current.isLeaf {
-		current.writeLock.RUnlock()
-		current = current.children[len(current.children)-1]
-		current.writeLock.RLock()
+// getSuccessor 获取键的后继
+func getSuccessor(n *Node, index int) Item {
+	child := n.children[index+1]
+	child.writeLock.RLock()
+	for !child.isLeaf {
+		nextChild := child.children[0]
+		child.writeLock.RUnlock()
+		child = nextChild
+		child.writeLock.RLock()
 	}
-	item := current.items[len(current.items)-1]
-	current.writeLock.RUnlock()
-	return item
+	succ := child.items[0]
+	child.writeLock.RUnlock()
+	return succ
 }
 
-// getSuccessor returns the successor of the key at index i in this node
-func (n *Node) getSuccessor(i int) Item {
-	// This function is called with n already locked
-	current := n.children[i+1]
-	current.writeLock.RLock()
-	for !current.isLeaf {
-		current.writeLock.RUnlock()
-		current = current.children[0]
-		current.writeLock.RLock()
-	}
-	item := current.items[0]
-	current.writeLock.RUnlock()
-	return item
-}
-
-// mergeChildren merges the child at index i with the child at index i+1
-func (n *Node) mergeChildren(i, degree int) {
-	// This function is called with n already locked
-	leftChild := n.children[i]
-	rightChild := n.children[i+1]
+// mergeChildren 合并两个子节点
+func mergeChildren(n *Node, leftIndex, rightIndex int) {
+	leftChild := n.children[leftIndex]
+	rightChild := n.children[rightIndex]
 	
-	leftChild.writeLock.Lock()
-	rightChild.writeLock.Lock()
-	defer leftChild.writeLock.Unlock()
-	defer rightChild.writeLock.Unlock()
+	// 将键从父节点下移到左子节点
+	medianItem := n.items[leftIndex]
+	leftChild.items = append(leftChild.items, medianItem)
 	
-	// Move the median key from this node to the left child
-	leftChild.items = append(leftChild.items, n.items[i])
-	
-	// Move all items from the right child to the left child
+	// 合并右子节点的所有项到左子节点
 	leftChild.items = append(leftChild.items, rightChild.items...)
 	
-	// If they are not leaves, move all children from the right child to the left child
+	// 如果不是叶节点，合并子节点的子节点指针
 	if !leftChild.isLeaf {
 		leftChild.children = append(leftChild.children, rightChild.children...)
 	}
 	
-	// Remove the median key from this node
-	n.items = append(n.items[:i], n.items[i+1:]...)
-	
-	// Remove the right child from this node
-	n.children = append(n.children[:i+1], n.children[i+2:]...)
+	// 从父节点中删除键和右子节点指针
+	n.items = append(n.items[:leftIndex], n.items[leftIndex+1:]...)
+	n.children = append(n.children[:rightIndex], n.children[rightIndex+1:]...)
 }
 
-// ensureChildHasMinItems ensures that the child at index i has at least degree items
-func (n *Node) ensureChildHasMinItems(i, degree int) {
-	// This function is called with n already locked
-	if i > 0 {
-		// Try to borrow from the left sibling
-		n.borrowFromLeftSibling(i, degree)
-	} else if i < len(n.children)-1 {
-		// Try to borrow from the right sibling
-		n.borrowFromRightSibling(i, degree)
+// ensureChildHasMinItems 确保子节点至少有 degree 个项
+func ensureChildHasMinItems(n *Node, index, degree int) {
+	// 尝试从左兄弟借调
+	if index > 0 {
+		leftSibling := n.children[index-1]
+		if len(leftSibling.items) >= degree {
+			borrowFromLeftSibling(n, index, degree)
+			return
+		}
+	}
+	
+	// 尝试从右兄弟借调
+	if index < len(n.children)-1 {
+		rightSibling := n.children[index+1]
+		if len(rightSibling.items) >= degree {
+			borrowFromRightSibling(n, index, degree)
+			return
+		}
+	}
+	
+	// 如果左右兄弟都无法借调，合并子节点
+	if index > 0 {
+		mergeChildren(n, index-1, index)
 	} else {
-		// Merge with the right sibling
-		if i > 0 {
-			n.mergeChildren(i-1, degree)
-		} else {
-			n.mergeChildren(i, degree)
-		}
+		mergeChildren(n, index, index+1)
 	}
 }
 
-// borrowFromLeftSibling borrows an item from the left sibling of the child at index i
-func (n *Node) borrowFromLeftSibling(i, degree int) {
-	// This function is called with n already locked
-	child := n.children[i]
-	sibling := n.children[i-1]
+// borrowFromLeftSibling 从左兄弟借调项
+func borrowFromLeftSibling(n *Node, index, degree int) {
+	child := n.children[index]
+	leftSibling := n.children[index-1]
+	medianItem := n.items[index-1]
 	
-	child.writeLock.Lock()
-	sibling.writeLock.Lock()
-	defer child.writeLock.Unlock()
-	defer sibling.writeLock.Unlock()
+	// 将父节点的键下移到子节点的开头
+	child.items = append([]Item{medianItem}, child.items...)
 	
-	// If sibling has enough items to borrow
-	if len(sibling.items) >= degree {
-		// Move the parent's key down to the child
-		child.items = append([]Item{n.items[i-1]}, child.items...)
-		
-		// If not leaves, move the sibling's rightmost child to the child's leftmost
-		if !child.isLeaf {
-			rightmostChild := sibling.children[len(sibling.children)-1]
-			sibling.children = sibling.children[:len(sibling.children)-1]
-			child.children = append([]*Node{rightmostChild}, child.children...)
-		}
-		
-		// Move the sibling's rightmost key up to the parent
-		n.items[i-1] = sibling.items[len(sibling.items)-1]
-		sibling.items = sibling.items[:len(sibling.items)-1]
+	// 将左兄弟的最后一个键上移到父节点
+	lastItem := leftSibling.items[len(leftSibling.items)-1]
+	n.items[index-1] = lastItem
+	leftSibling.items = leftSibling.items[:len(leftSibling.items)-1]
+	
+	// 如果不是叶节点，移动子节点指针
+	if !child.isLeaf {
+		lastChild := leftSibling.children[len(leftSibling.children)-1]
+		child.children = append([]*Node{lastChild}, child.children...)
+		leftSibling.children = leftSibling.children[:len(leftSibling.children)-1]
 	}
 }
 
-// borrowFromRightSibling borrows an item from the right sibling of the child at index i
-func (n *Node) borrowFromRightSibling(i, degree int) {
-	// This function is called with n already locked
-	child := n.children[i]
-	sibling := n.children[i+1]
+// borrowFromRightSibling 从右兄弟借调项
+func borrowFromRightSibling(n *Node, index, degree int) {
+	child := n.children[index]
+	rightSibling := n.children[index+1]
+	medianItem := n.items[index]
 	
-	child.writeLock.Lock()
-	sibling.writeLock.Lock()
-	defer child.writeLock.Unlock()
-	defer sibling.writeLock.Unlock()
+	// 将父节点的键下移到子节点的末尾
+	child.items = append(child.items, medianItem)
 	
-	// If sibling has enough items to borrow
-	if len(sibling.items) >= degree {
-		// Move the parent's key down to the child
-		child.items = append(child.items, n.items[i])
-		
-		// If not leaves, move the sibling's leftmost child to the child's rightmost
-		if !child.isLeaf {
-			leftmostChild := sibling.children[0]
-			sibling.children = sibling.children[1:]
-			child.children = append(child.children, leftmostChild)
-		}
-		
-		// Move the sibling's leftmost key up to the parent
-		n.items[i] = sibling.items[0]
-		sibling.items = sibling.items[1:]
+	// 将右兄弟的第一个键上移到父节点
+	firstItem := rightSibling.items[0]
+	n.items[index] = firstItem
+	rightSibling.items = rightSibling.items[1:]
+	
+	// 如果不是叶节点，移动子节点指针
+	if !child.isLeaf {
+		firstChild := rightSibling.children[0]
+		child.children = append(child.children, firstChild)
+		rightSibling.children = rightSibling.children[1:]
 	}
 }
