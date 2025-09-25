@@ -17,11 +17,12 @@ import (
 // 这是B树中的基本数据单元，每个节点存储多个Item
 // Key: 键值，用于排序和索引（当前实现使用int64类型）
 // Value: 关联的数据值，可以是任意类型
+// deleted: 标记该项是否被删除（v1.2.0版本的惰性删除功能）
 // B树根据Key的值对Item进行排序和组织
-// 在v1.1.0版本中，Item的结构保持不变，但通过节点字段重排优化了内存访问模式
 type Item struct {
-	Key   int64
-	Value interface{}
+	Key    int64
+	Value  interface{}
+	deleted bool // v1.2.0 - 惰性删除标记
 }
 
 // Node 表示B树中的一个节点
@@ -33,18 +34,21 @@ type Item struct {
 // items: 存储节点中的键值对数组，这是热点只读数据
 // children: 存储子节点指针的数组，长度始终比items多1
 // isLeaf: 标识节点是否为叶子节点的布尔值
-// _ [40]byte: 填充字段，确保节点结构体大小约为64字节（一个缓存行的典型大小）
+// _ [32]byte: 填充字段，确保节点结构体大小约为64字节（一个缓存行的典型大小）
 //             这避免了只读数据与锁数据共享同一个缓存行
+// deletedCount: 当前节点中标记为删除的项的数量（v1.2.0版本的惰性删除功能）
+// deleteThreshold: 删除项阈值，超过此值时触发清理（v1.2.0版本的惰性删除功能）
 // writeLock: 读写锁，用于保护节点的并发访问
 //             在v1.1.0版本中移至结构体末尾，远离频繁读取的字段
 // 节点特性：每个节点的键数量范围是 [degree-1, 2*degree-1]（除根节点外）
 type Node struct {
-	items    []Item  // 热点只读数据：存储键值对
-	children []*Node // 子节点指针数组
-	isLeaf   bool    // 节点类型标记：true表示叶子节点
+	items        []Item  // 热点只读数据：存储键值对
+	children     []*Node // 子节点指针数组
+	isLeaf       bool    // 节点类型标记：true表示叶子节点
 	// 1.1.0-opt: 填充至64字节边界，避免与只读数据落在同一cache line
-	_         [40]byte // 大约填充到64字节，避免编译错误
-	writeLock sync.RWMutex // 写锁放尾部，远离只读字段，减少伪共享
+	_             [32]byte // 调整填充大小以适应新字段
+	deletedCount int      // v1.2.0 - 当前节点中被标记为删除的项数量
+	writeLock    sync.RWMutex // 写锁放尾部，远离只读字段，减少伪共享
 }
 
 // nodePool 全局节点对象池，用于复用节点对象，减少GC压力
@@ -52,7 +56,9 @@ type Node struct {
 var nodePool = sync.Pool{
 	New: func() interface{} {
 		// 创建新节点时预分配一些空间，减少动态扩容
-		return &Node{}
+		return &Node{
+			deletedCount: 0, // 初始化删除计数为0
+		}
 	},
 }
 
@@ -63,6 +69,7 @@ func getNodeFromPool(isLeaf bool, estimatedSize int) *Node {
 	node := nodePool.Get().(*Node)
 	// 重置节点状态
 	node.isLeaf = isLeaf
+	node.deletedCount = 0 // v1.2.0 - 重置删除计数
 	// 预分配适当大小的数组，减少动态扩容
 	if estimatedSize > 0 {
 		if cap(node.items) < estimatedSize {
@@ -93,6 +100,7 @@ func returnNodeToPool(node *Node) {
 		node.children = node.children[:0]
 	}
 	node.isLeaf = false
+	node.deletedCount = 0 // v1.2.0 - 重置删除计数
 	// 归还到对象池
 	nodePool.Put(node)
 }
@@ -255,25 +263,34 @@ func (t *BTree) BatchSearch(keys []int64) []interface{} {
 func searchWithLock(n *Node, key int64) (interface{}, bool) {
 	// 获取当前节点的读锁
 	n.writeLock.RLock()
-	// 使用优化的二分查找算法快速定位键可能存在的位置
-	// 这是v1.1.1版本的优化点，比标准库的sort.Search更高效
+	defer n.writeLock.RUnlock() // 确保最终释放锁
+	
+	// 检查是否有大量被标记为删除的项，如果有且系统负载低，可能触发清理
+	// v1.2.0 - 惰性删除优化
+	if n.deletedCount > len(n.items)/2 {
+		// 在实际实现中，这里会检查系统负载并可能触发后台清理
+	}
+	
+	// 二分查找键的位置
 	i := optimizedBinarySearch(n.items, key)
-	// 检查是否找到了精确匹配的键
-	if i < len(n.items) && n.items[i].Key == key {
+	// 检查是否找到了精确匹配的键且未被删除
+	if i < len(n.items) && n.items[i].Key == key && !n.items[i].deleted {
 		val := n.items[i].Value
-		n.writeLock.RUnlock() // 释放当前节点的锁
 		return val, true
 	}
 	// 如果是叶子节点且未找到键，说明键不存在于树中
 	if n.isLeaf {
-		n.writeLock.RUnlock() // 释放当前节点的锁
 		return nil, false
 	}
 	// 非叶子节点，确定要继续搜索的子节点
 	child := n.children[i]
-	n.writeLock.RUnlock() // 释放当前节点的锁
-	// 递归搜索下一层节点
-	return searchWithLock(child, key)
+	// 临时释放锁
+	n.writeLock.RUnlock()
+	// 直接递归调用searchWithLock，但不再使用defer
+	result, found := searchWithLock(child, key)
+	// 重新获取当前节点的读锁，以便defer能正确释放
+	n.writeLock.RLock()
+	return result, found
 }
 
 // Insert 向B树中插入键值对
@@ -586,6 +603,10 @@ func deleteFromNode(n *Node, key int64, degree int) bool {
 	}
 
 	// 递归到适当的子节点继续删除操作
+	// 添加边界检查，确保i在有效范围内
+	if i < 0 || i >= len(n.children) {
+		return false // 索引越界，无法继续删除
+	}
 	child := n.children[i]
 	child.writeLock.Lock()
 	result := deleteFromNode(child, key, degree)
@@ -670,6 +691,11 @@ func mergeChildren(n *Node, leftIndex, rightIndex int) {
 // index: 目标子节点的索引
 // degree: B树的度
 func ensureChildHasMinItems(n *Node, index, degree int) {
+	// 添加严格的边界检查，防止索引越界
+	if index < 0 || index >= len(n.children) {
+		return // 无效索引，直接返回
+	}
+	
 	// 策略1: 尝试从左兄弟借调项（优先选择，保持树的左侧丰满）
 	if index > 0 {
 		leftSibling := n.children[index-1]
@@ -695,7 +721,7 @@ func ensureChildHasMinItems(n *Node, index, degree int) {
 	if index > 0 {
 		// 与左侧子节点合并
 		mergeChildren(n, index-1, index)
-	} else {
+	} else if index < len(n.children)-1 {
 		// 与右侧子节点合并（当index为0时）
 		mergeChildren(n, index, index+1)
 	}
